@@ -135,7 +135,16 @@ EXAMPLES: dict[tuple[str, str], list[str]] = {
     ("registration_login", "forgot_password"): [
         "I forgot my password", "reset my password", "can't log in, need a new password", "password bhool gaya",
     ],
+    ("general_chat", "assistant_help"): [
+        "what type of products do you have", "what types of products do you sell",
+        "what kind of products do you have", "what kinds of products do you offer",
+        "what categories do you carry", "what all products do you sell", "what do you sell",
+        "tell me about your store", "tell me about this store", "tell me about your products",
+        "who are you", "what can you do", "how are you", "thank you", "good morning",
+        "are you a bot", "just browsing", "aapke store mein kya milta hai",
+    ],
     ("fallback", "clarify"): [
-        "hmm", "can you help me with something", "asdkfj", "hello", "hi there", "ok", "thanks", "what can you do",
+        "hmm", "can you help me with something", "asdkfj", "i have a question",
+        "are you real", "nice to meet you", "never mind", "sorry about that",
     ],
 }

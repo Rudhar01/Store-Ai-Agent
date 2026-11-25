@@ -646,6 +646,91 @@ def _is_assistant_help(msg_low: str) -> bool:
     ])
 
 
+_STORE_OVERVIEW_RE = re.compile(
+    r"^(?:(?:can|could|would)\s+you\s+(?:please\s+)?(?:tell|show|explain)\s+(?:me\s+)?)?"
+    r"(?:"
+    r"what\s+(?:types?|kinds?|sorts?|categories|variety|range|all)?\s*(?:of\s+)?(?:products?|items?|things?|stuff|categories|merchandise|stock)\s+"
+    r"(?:do\s+you\s+|does\s+(?:the|this|your)\s+store\s+|you\s+)?(?:have|sell|offer|carry|stock)"
+    r"|what\s+(?:all\s+)?(?:do\s+you\s+|does\s+(?:the|this|your)\s+store\s+)(?:sell|offer|carry|have|stock)"
+    r"|what\s+(?:kind|type|sort)\s+of\s+(?:store|shop|brand|website)\s+is\s+(?:this|it)"
+    r"|tell\s+me\s+(?:a\s+bit\s+|more\s+)?about\s+(?:your|the|this)\s+(?:store|shop|brand|company|catalog|collection|products?|items?)"
+    r"|what\s+is\s+(?:this|your)\s+(?:store|shop)\s*(?:all\s+about)?"
+    r")[\s?!.]*$",
+    re.IGNORECASE,
+)
+
+_CASUAL_CHAT_EXACT = {
+    "thank you", "thanks", "thanks a lot", "thank you so much", "many thanks", "appreciate it", "thx",
+    "bye", "goodbye", "see you", "see you later", "talk to you later", "have a great day", "good night", "take care",
+    "how are you", "how are u", "how r you", "how's it going", "hows it going", "what's up", "whats up",
+    "how do you do", "how is it going", "how's your day", "nice to meet you",
+    "are you a bot", "are you human", "are you real", "are you an ai", "are you ai",
+    "who made you", "who created you", "what is your name", "what's your name",
+    "ok", "okay", "alright", "cool", "great", "awesome", "nice", "perfect", "got it", "understood",
+    "sounds good", "sure", "yes", "no", "nope", "maybe", "hmm", "never mind", "nevermind",
+    "sorry", "my bad", "no problem", "np", "you're welcome", "welcome", "test", "testing",
+    "i'm just browsing", "im just browsing", "just browsing", "just looking", "nothing much",
+    "i have a question", "can i ask a question", "can i ask something", "can we talk", "talk to me",
+}
+
+_CONVERSATIONAL_Q_WORDS = {
+    "what", "which", "who", "whom", "whose", "where", "when", "why", "how",
+    "is", "are", "am", "was", "were", "do", "does", "did",
+    "can", "could", "would", "should", "will", "have", "has", "may", "might",
+}
+_CONVERSATIONAL_PRONOUNS = {
+    "you", "your", "you're", "youre", "yourself", "i'm", "im", "i've", "we", "us", "me",
+    "bot", "ai", "human", "assistant", "agent", "store", "shop", "website", "company", "brand",
+    "joke", "question", "language", "hindi", "english", "browsing", "chat", "talk", "speak",
+    "thanks", "thank", "sorry", "hello", "hi", "hey", "bye", "ok", "okay", "sure", "yes", "no",
+    "good", "cool", "great", "nice", "awesome", "helpful",
+}
+
+
+def _is_store_overview_query(msg_low: str) -> bool:
+    clean = (msg_low or "").strip(" .,!?")
+    if not clean:
+        return False
+    # Never catch queries with price constraints (those are catalog/budget searches like "what products under 800")
+    if re.search(r"\b(under|below|less\s+than|above|over|between|cheapest)\b", clean):
+        return False
+    return bool(_STORE_OVERVIEW_RE.match(clean))
+
+
+def _is_conversational_chitchat(msg_low: str) -> bool:
+    clean = (msg_low or "").strip(" .,!?")
+    if not clean:
+        return False
+    if clean in _CASUAL_CHAT_EXACT or clean in _EXACT_GREETINGS:
+        return True
+    if any(p in clean for p in [
+        "thank you", "thanks a lot", "thank you so much", "appreciate it",
+        "how are you", "how's it going", "what's up", "how do you do",
+        "are you a bot", "are you an ai", "are you human", "are you real",
+        "who created you", "who made you", "what is your name", "what's your name",
+        "goodbye", "see you later", "talk to you later", "have a great day",
+        "just browsing", "just looking", "have a question", "can i ask",
+        "tell me a joke", "speak hindi", "speak english",
+    ]):
+        return True
+    return False
+
+
+def is_safe_conversational_message(msg_low: str) -> bool:
+    """True when a short/general phrase is conversational rather than a literal product query."""
+    clean = (msg_low or "").strip(" .,!?")
+    if not clean:
+        return False
+    if _is_store_overview_query(clean) or _is_conversational_chitchat(clean) or _is_greeting(clean) or _is_assistant_help(clean):
+        return True
+    words = re.findall(r"[a-z']+", clean)
+    if not words:
+        return False
+    if words[0] in _CONVERSATIONAL_Q_WORDS or (set(words) & _CONVERSATIONAL_PRONOUNS):
+        return True
+    return False
+
+
 def _is_view_cart_query(msg_low: str) -> bool:
     clean = msg_low.strip(" .,!?")
     if clean in _EXACT_CART_VIEW or clean in {"cart", "my bag", "the cart"}:
@@ -731,6 +816,8 @@ def _is_edit_address_query(msg_low: str) -> bool:
 def _is_product_search_query(msg_low: str) -> bool:
     if any(q in msg_low for q in ["how to", "how do i", "when will", "why", "who are you", "what can you do", "where is my", "where are my"]):
         return False
+    if _is_store_overview_query(msg_low) or _is_conversational_chitchat(msg_low):
+        return False
     if re.search(r"\b(cart|bag|basket|checkout|orders?|track|tracking|refund|return|cancel|warranty|claim|login|register|logout|sign in|sign up|policy|policies|shipping|delivery|contact|support|email|address|phone|help|pay|payment|payments|upi|cod|cash|card|cards|otp|reorder|remind|reminder|drop|drops|alert|restock|swap)\b", msg_low):
         return False
     if _is_greeting(msg_low) or _is_assistant_help(msg_low) or _is_view_cart_query(msg_low) or _is_checkout_query(msg_low):
@@ -741,11 +828,11 @@ def _is_product_search_query(msg_low: str) -> bool:
         return True
     if re.match(r"^(?:search|find|show|look\s+for|looking\s+for|do\s+you\s+have)\s+(?:for\s+)?(.+)$", msg_low):
         return True
+    if re.match(r"^(?:what|which)\s+(?:all\s+)?(.+?)\s+do\s+you\s+(?:have|sell|carry|offer)\??$", msg_low):
+        return True
     words = msg_low.split()
-    if 1 <= len(words) <= 5:
-        stopwords = {"ok", "okay", "yes", "no", "thanks", "thank", "bye", "good", "sure", "hi", "hello", "hey", "help", "cool"}
-        if not (set(words) & stopwords):
-            return True
+    if 1 <= len(words) <= 5 and not is_safe_conversational_message(msg_low):
+        return True
     return False
 
 
@@ -757,6 +844,8 @@ def _extract_search_product_query(user_message: str) -> tuple[str, bool]:
         cleaned = _SEARCH_LEAD_IN_PATTERN.sub("", msg).strip()
     else:
         m = re.match(r"^(?:search|find|show|look\s+for|looking\s+for|do\s+you\s+have)\s+(?:for\s+)?(.+)$", msg, re.IGNORECASE)
+        if not m:
+            m = re.match(r"^(?:what|which)\s+(?:all\s+)?(.+?)\s+do\s+you\s+(?:have|sell|carry|offer)\??$", msg, re.IGNORECASE)
         cleaned = m.group(1).strip() if m else msg
     content_only = _SEARCH_FILLER_PATTERN.sub("", cleaned).strip(" .,!?")
     if not content_only:
@@ -814,13 +903,25 @@ def _fast_classify(user_message: str, language: str = "en") -> dict | None:
             "is_action": False,
         }
 
-    # 3. Capabilities / Help
-    if _is_assistant_help(msg_low):
+    # 3. Capabilities / Help / Store & Catalog Overview / Casual Chit-Chat
+    if _is_assistant_help(msg_low) or _is_store_overview_query(msg_low):
         return {
             "intent": "general_chat",
             "action": "assistant_help",
             "entities": {},
             "confidence": 0.95,
+            "requires_confirmation": False,
+            "language": language,
+            "message_type": "normal",
+            "is_action": False,
+        }
+
+    if _is_conversational_chitchat(msg_low):
+        return {
+            "intent": "fallback",
+            "action": "clarify",
+            "entities": {},
+            "confidence": 0.9,
             "requires_confirmation": False,
             "language": language,
             "message_type": "normal",

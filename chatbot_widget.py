@@ -104,6 +104,7 @@ _RESCUABLE = {
     ("customer_account", "get_my_orders"),
     ("customer_account", "get_recommendations"),
     ("product_search", "search_products"),
+    ("general_chat", "assistant_help"),
     ("order_tracking", "track_order"),
     ("order_tracking", "list_recent_orders"),
     ("order_management", "check_return_eligibility"),
@@ -539,6 +540,8 @@ def _is_product_search(message: str) -> tuple[str, bool] | None:
         return None
     if any(q in msg_low for q in ["how to", "how do i", "when will", "why", "who are you", "what can you do", "where is my", "where are my"]):
         return None
+    if intent_classifier._is_store_overview_query(msg_low) or intent_classifier._is_conversational_chitchat(msg_low):
+        return None
     if _NON_PRODUCT_SEARCH_KW.search(msg_low):
         return None
     if msg_low in _EXACT_GREETINGS or msg_low in _EXACT_CHECKOUT or msg_low in _EXACT_CART_VIEW:
@@ -569,17 +572,25 @@ def _is_product_search(message: str) -> tuple[str, bool] | None:
         cleaned = _LEADING_ARTICLE.sub("", cleaned).strip(" .,!?")
         return (cleaned, False)
 
-    # 3. Short standalone phrases (1 to 5 words, like 'silence tshirt', 'cargo pants', 'black hoodie')
-    words = msg.split()
-    if 1 <= len(words) <= 5:
-        stopwords = {"ok", "okay", "yes", "no", "thanks", "thank", "bye", "good", "sure", "hi", "hello", "hey", "help"}
-        if not (set(w.lower() for w in words) & stopwords):
-            cleaned = _LEADING_ARTICLE.sub("", msg).strip(" .,!?")
-            _, p_stripped = extract_price_filters(cleaned)
-            content_only = _SEARCH_FILLER.sub("", p_stripped).strip(" .,!?")
-            if not content_only:
-                return (cleaned, True)
+    # 2b. Specific named product question (e.g. 'what snowboards do you have')
+    m_what = re.match(r"^(?:what|which)\s+(?:all\s+)?(.+?)\s+do\s+you\s+(?:have|sell|carry|offer)\??$", msg, re.IGNORECASE)
+    if m_what:
+        cleaned = _LEADING_ARTICLE.sub("", m_what.group(1)).strip(" .,!?")
+        content_only = _SEARCH_FILLER.sub("", cleaned).strip(" .,!?")
+        if content_only:
             return (cleaned, False)
+        return (cleaned, True)
+
+    # 3. Short standalone product phrases (1 to 5 words, e.g. 'silence tshirt', 'cargo pants', 'black hoodie')
+    # Never capture conversational small talk or WH/pronoun questions as literal product names.
+    words = msg.split()
+    if 1 <= len(words) <= 5 and not intent_classifier.is_safe_conversational_message(msg_low):
+        cleaned = _LEADING_ARTICLE.sub("", msg).strip(" .,!?")
+        _, p_stripped = extract_price_filters(cleaned)
+        content_only = _SEARCH_FILLER.sub("", p_stripped).strip(" .,!?")
+        if not content_only:
+            return (cleaned, True)
+        return (cleaned, False)
 
     return None
 
@@ -1071,6 +1082,17 @@ async def _execute_and_reply(store: SimpleNamespace, intent: str, action: str, e
             orders = data["orders"]
         elif isinstance(data.get("active_orders"), list):
             orders = [{**o, "group": "active"} for o in (data.get("active_orders") or [])] + [{**o, "group": "past"} for o in (data.get("past_orders") or [])]
+
+    if action == "assistant_help" and intent_classifier._is_store_overview_query(original_message.lower()) and isinstance(data, dict):
+        store_nm = data.get("store_name") or "our store"
+        if products:
+            sample_names = ", ".join(p.get("name") for p in products[:5] if p.get("name"))
+            data["message"] = (
+                f"At {store_nm}, we offer a range of products including {sample_names}! "
+                f"Tell me what style, category, or price range you're looking for and I'll be happy to help."
+            )
+        else:
+            data["message"] = f"Welcome to {store_nm}! You can ask me about our products, check availability, track orders, or manage your cart."
 
     rag_query = original_message
     if action == "answer_policy_question" and entities.get("policy_type"):
@@ -1592,6 +1614,21 @@ async def _chat_impl(req: ChatRequest):
     _remember_customer(req.shop, req.session_id, customer_id, customer_email, customer_name, visitor_id=req.visitor_id)
     customer_profile = await customer_profiles.get_profile(req.shop, customer_id) if customer_id else None
 
+    # Vaulted Direct Order Confirmation / Detail Editing Flow
+    import customer_order_vault
+    if customer_order_vault.has_pending_order(req.shop, req.session_id, customer_id=customer_id, customer_email=customer_email):
+        vault_res = await customer_order_vault.handle_pending_order_message(
+            store=store,
+            shop=req.shop,
+            session_id=req.session_id,
+            message=message,
+            customer_id=customer_id,
+            customer_email=customer_email,
+        )
+        if vault_res:
+            _log(req.shop, message, vault_res.get("status", "done"), "order_management", "direct_order_confirm", {}, vault_res.get("reply", ""))
+            return vault_res
+
     _prune_pending()
     key = _pkey(req.shop, req.session_id)
     pending = PENDING.get(key)
@@ -1649,13 +1686,12 @@ async def _chat_impl(req: ChatRequest):
     _m_rem = _is_remove_from_cart(message)
     _is_pol, _pol_type = _is_policy_query(_msg_lower)
 
-    # Direct Order Request: customer asks agent to order a product for them directly.
-    # Pre-fills customer and order details and takes customer straight to payment checkout page.
+    # Direct Order Request: pre-fill stored customer details & ask for confirmation before placing order.
     import direct_order_service
     _is_dir, _dir_p, _dir_q = direct_order_service.is_direct_order_request(message)
     if _is_dir:
         last_prod = _SESSION_LAST_PRODUCT.get((req.shop, req.session_id))
-        dir_res = await direct_order_service.handle_direct_order_request(
+        dir_res = await customer_order_vault.start_order_with_confirmation(
             store=store,
             message=message,
             session_id=req.session_id,
@@ -1704,9 +1740,14 @@ async def _chat_impl(req: ChatRequest):
         reply = "Awesome! Let me know if there's anything else you'd like to check out or do."
         _log(req.shop, message, "done", "general_chat", "assistant_help", {}, reply)
         return {"status": "done", "reply": reply, "language": "en"}
-    # 3. Assistant Capabilities / Help
-    elif any(p in _msg_lower for p in ["who are you", "what can you do", "help me", "what are your features", "how can you help", "what do you do", "tell me what you can do"]) or _msg_lower in {"help", "features"}:
+    # 3. Assistant Capabilities / Help / Store & Catalog Overview / Conversational Chit-Chat
+    elif any(p in _msg_lower for p in ["who are you", "what can you do", "help me", "what are your features", "how can you help", "what do you do", "tell me what you can do"]) or _msg_lower in {"help", "features"} or intent_classifier._is_store_overview_query(_msg_lower):
         intent, action = "general_chat", "assistant_help"
+        entities = {}
+        language = "en"
+        classification = {"intent": intent, "action": action, "entities": entities, "language": language, "requires_confirmation": False, "message_type": "normal", "is_action": False}
+    elif intent_classifier._is_conversational_chitchat(_msg_lower):
+        intent, action = "fallback", "clarify"
         entities = {}
         language = "en"
         classification = {"intent": intent, "action": action, "entities": entities, "language": language, "requires_confirmation": False, "message_type": "normal", "is_action": False}
@@ -1980,6 +2021,13 @@ async def _chat_impl(req: ChatRequest):
         action = classification["action"]
         entities = classification.get("entities") or {}
         language = classification.get("language", "en")
+
+        # Safeguard: if LLM still misclassified a broad store-overview or casual message as product search, redirect cleanly
+        if (intent, action) == ("product_search", "search_products"):
+            if intent_classifier._is_store_overview_query(_msg_lower):
+                intent, action, entities = "general_chat", "assistant_help", {}
+            elif intent_classifier._is_conversational_chitchat(_msg_lower):
+                intent, action, entities = "fallback", "clarify", {}
 
     message_type = classification.get("message_type") or intent_classifier.determine_message_type(intent, action, message)
     is_action = classification.get("is_action") if "is_action" in classification else (message_type == "action")
@@ -2369,6 +2417,20 @@ async def confirm(req: ConfirmRequest):
     customer_email = _session_customer_email(req.shop, req.session_id) or (req.customer_email or "").strip().lower()
     customer_name  = _session_customer_name(req.shop, req.session_id)  or (req.customer_name  or "").strip()
     _remember_customer(req.shop, req.session_id, customer_id, customer_email, customer_name)
+
+    import customer_order_vault
+    if customer_order_vault.has_pending_order(req.shop, req.session_id, customer_id=customer_id, customer_email=customer_email):
+        vault_confirm_res = await customer_order_vault.handle_confirm_button(
+            store=store,
+            shop=req.shop,
+            session_id=req.session_id,
+            confirmed=req.confirmed,
+            customer_id=customer_id,
+            customer_email=customer_email,
+        )
+        if vault_confirm_res:
+            _log(req.shop, f"confirmed={req.confirmed}", vault_confirm_res.get("status", "done"), "order_management", "direct_order_confirm", {}, vault_confirm_res.get("reply", ""))
+            return vault_confirm_res
 
     _prune_pending()
     pending = PENDING.pop(_pkey(req.shop, req.session_id), None)

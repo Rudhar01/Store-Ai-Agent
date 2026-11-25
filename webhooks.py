@@ -292,6 +292,12 @@ async def orders_webhook(request: Request):
             )
             if email:
                 repo.mark_abandoned_checkout_recovered(shop, email)
+        if shop and payload:
+            try:
+                import customer_order_vault
+                await customer_order_vault.sync_from_shopify_order(shop, payload)
+            except Exception as vault_err:
+                print(f"webhooks: vault order sync error: {vault_err!r}")
     except Exception as e:
         print(f"webhooks: orders_webhook sync error: {e!r}")
     return PlainTextResponse("ok")
@@ -323,6 +329,21 @@ async def customers_update_webhook(request: Request):
                 currency=payload.get("currency"),
                 addresses=addr_str,
             )
+            try:
+                import customer_order_vault
+                await customer_order_vault.save_customer_order_profile(
+                    shop=shop,
+                    customer_id=cid or None,
+                    email=email or None,
+                    details={
+                        "first_name": payload.get("first_name") or "",
+                        "last_name": payload.get("last_name") or "",
+                        "phone": payload.get("phone") or def_addr.get("phone") or "",
+                        "shipping_address": def_addr if def_addr.get("address1") else None,
+                    },
+                )
+            except Exception as vault_err:
+                print(f"webhooks: vault customer sync error: {vault_err!r}")
     except Exception as e:
         print(f"webhooks: customers_update_webhook sync error: {e!r}")
     return PlainTextResponse("ok")

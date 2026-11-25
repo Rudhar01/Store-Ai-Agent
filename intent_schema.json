@@ -561,7 +561,7 @@
         },
         {
           "name": "search_products",
-          "description": "Find products by name, category or attributes, optionally filtered by price, color or size.",
+          "description": "Find SPECIFIC products by name, category or attributes, optionally filtered by price, color or size. DO NOT use this for general conversational questions asking what types/kinds of products the store sells (e.g. 'what type of products do you have', 'what do you sell', 'tell me about your store') or small talk (use general_chat.assistant_help instead).",
           "requires_confirmation": false,
           "required_entities": [],
           "optional_entities": [
@@ -674,11 +674,11 @@
     },
     {
       "name": "general_chat",
-      "description": "User greets the assistant, asks what the store sells, asks about assistant capabilities, or engages in casual shopping conversation.",
+      "description": "User greets the assistant, asks broadly what types/kinds of products or categories the store sells, asks about assistant capabilities, expresses thanks/farewell, or engages in casual shopping conversation.",
       "actions": [
         {
           "name": "assistant_help",
-          "description": "Welcome the shopper, explain what the assistant can do (browse products, update cart, track orders, warranty claims, policy checks, OTP checkout), and invite them to explore.",
+          "description": "Welcome the shopper, answer broad conversational questions about what types of products/categories the store offers (like 'what type of products do you have' or 'what do you sell'), explain what the assistant can do, and engage warmly in casual conversation.",
           "requires_confirmation": false,
           "required_entities": [],
           "optional_entities": [],
@@ -686,13 +686,23 @@
             "hello",
             "hi",
             "hey there",
+            "good morning",
+            "how are you",
+            "thank you",
             "who are you",
+            "are you a bot",
             "what can you do",
             "help me",
             "tell me about your store",
             "what do you sell",
+            "what type of products do you have",
+            "what kind of products do you sell",
+            "what categories do you offer",
+            "what products do you have",
+            "what all do you have",
             "how can you help me",
-            "tell me about this store"
+            "tell me about this store",
+            "i am just browsing"
           ]
         },
         {
