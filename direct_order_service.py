@@ -20,6 +20,7 @@ from urllib.parse import quote, urlencode
 import httpx
 
 import customer_profiles
+import email_utils
 import repository_appwrite as repo
 
 logger = logging.getLogger("direct_order_service")
@@ -169,7 +170,9 @@ async def resolve_customer_order_details(
     from Appwrite customer profiles and Shopify customer records so orders can be
     pre-filled without manual effort by the customer."""
     details = {
-        "email": (customer_email or "").strip().lower(),
+        # Strip dummy/placeholder emails (e.g. shopper@domain.com) immediately so they
+        # never reach Shopify's order system and cause bounce NDRs to the store owner.
+        "email": (customer_email or "").strip().lower() if not email_utils._is_dummy_email((customer_email or "").strip()) else "",
         "first_name": "",
         "last_name": "",
         "name": (customer_name or "").strip(),
@@ -191,7 +194,7 @@ async def resolve_customer_order_details(
         logger.debug("Failed fetching customer profile from Appwrite: %s", e)
 
     if profile:
-        if not details["email"] and profile.get("email"):
+        if not details["email"] and profile.get("email") and not email_utils._is_dummy_email(profile["email"]):
             details["email"] = profile["email"].strip().lower()
         if not details["first_name"] and profile.get("first_name"):
             details["first_name"] = profile["first_name"].strip()
@@ -227,7 +230,7 @@ async def resolve_customer_order_details(
             cust_resp = await shopify_actions._get(store, f"customers/{customer_id}.json")
             if cust_resp.status_code == 200:
                 cust_data = cust_resp.json().get("customer", {})
-                if not details["email"] and cust_data.get("email"):
+                if not details["email"] and cust_data.get("email") and not email_utils._is_dummy_email(cust_data["email"]):
                     details["email"] = cust_data["email"].strip().lower()
                 if not details["first_name"] and cust_data.get("first_name"):
                     details["first_name"] = cust_data["first_name"].strip()
@@ -292,7 +295,7 @@ async def create_shopify_draft_order(
     if cid and str(cid).isdigit():
         payload["draft_order"]["customer"] = {"id": int(cid)}
 
-    if customer_details.get("email"):
+    if customer_details.get("email") and not email_utils._is_dummy_email(customer_details["email"]):
         payload["draft_order"]["email"] = customer_details["email"]
 
     addr = customer_details.get("shipping_address")
@@ -325,7 +328,7 @@ def build_prefilled_checkout_url(
     """Builds Shopify's official pre-filled checkout permalink so the customer
     lands on checkout with the product and their personal/shipping details pre-populated."""
     params = {}
-    if customer_details.get("email"):
+    if customer_details.get("email") and not email_utils._is_dummy_email(customer_details["email"]):
         params["checkout[email]"] = customer_details["email"]
 
     addr = customer_details.get("shipping_address")
@@ -394,7 +397,7 @@ async def handle_direct_order_request(
         if cart_items:
             item_count = sum(it.get("quantity", 1) for it in cart_items)
             item_text = f"{item_count} item" if item_count == 1 else f"{item_count} items"
-            checkout_url = f"/checkout?checkout[email]={quote(customer_email)}" if customer_email else "/checkout"
+            checkout_url = f"/checkout?checkout[email]={quote(customer_email)}" if customer_email and not email_utils._is_dummy_email(customer_email) else "/checkout"
             reply_msg = f"Taking you directly to the payment page to complete your order with {item_text}."
             return {
                 "status": "checkout_redirect",

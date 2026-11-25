@@ -21,14 +21,32 @@ from email.mime.multipart import MIMEMultipart
 
 DEFAULT_SENDER = "support@dripire.com"
 
-_DUMMY_DOMAINS = {"domain.com", "example.com", "test.com", "sample.com", "store.com"}
+_DUMMY_DOMAINS = {
+    "domain.com", "example.com", "test.com", "sample.com", "store.com",
+    # Shopify dev/test placeholder domains
+    "shopify.com", "myshopify.com", "shopifyemail.com",
+    # Generic placeholder patterns
+    "placeholder.com", "noreply.com", "invalid.com", "nowhere.com",
+    "fake.com", "mailtest.com", "tempmail.com", "throwaway.com",
+}
+
+# Shopify test/placeholder local-parts (before the @) that indicate a fake customer email
+_DUMMY_LOCAL_PARTS = {"shopper", "customer", "test", "dummy", "noreply", "placeholder", "example"}
 
 
 def _is_dummy_email(email: str) -> bool:
     if not email or "@" not in email:
         return True
-    dom = email.split("@")[-1].strip().lower()
-    return dom in _DUMMY_DOMAINS
+    parts = email.strip().lower().split("@")
+    local = parts[0]
+    dom = parts[-1]
+    # Block known dummy/test domains
+    if dom in _DUMMY_DOMAINS:
+        return True
+    # Block Shopify-style placeholder combos: shopper@<anything>, customer@<anything>
+    if local in _DUMMY_LOCAL_PARTS:
+        return True
+    return False
 
 
 def _get_smtp_config():
