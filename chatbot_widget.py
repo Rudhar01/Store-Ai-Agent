@@ -458,14 +458,8 @@ _VIEW_CART_RE = re.compile(
     r"\b(view (my )?cart|show (me )?(my )?cart|what('s| is) in my cart|check (my )?cart|cart (items?|contents?)|my cart contains?|what do i have in my cart|see (my )?cart)\b",
     re.IGNORECASE,
 )
-_CART_LEAD_IN = re.compile(
-    r"^(?:can you\s+)?(?:could you\s+)?(?:please\s+)?(?:add\s+to\s+(?:my\s+|the\s+)?cart|add|put|place|insert|buy|get)\s+",
-    re.IGNORECASE,
-)
-_CART_TRAILING = re.compile(
-    r"\s+(?:to|in|into|for)?\s*(?:my|the)?\s*(?:cart|bag|basket)\s*$",
-    re.IGNORECASE,
-)
+_CART_LEAD_IN = intent_classifier._CART_ADD_LEAD_IN
+_CART_TRAILING = intent_classifier._CART_ADD_TRAILING
 
 
 def _is_add_to_cart(message: str) -> tuple[str, int] | None:
@@ -477,45 +471,20 @@ def _is_add_to_cart(message: str) -> tuple[str, int] | None:
     if bool(re.search(r"\b(?:place|create|proceed\s+with)\s+(?:an?\s+|the\s+|my\s+)?order\b", msg_low)):
         return None
     has_cart_kw = bool(re.search(r"\b(cart|bag|basket)\b", msg_low))
-    starts_add = bool(re.match(r"^(?:can you\s+)?(?:could you\s+)?(?:please\s+)?(?:add|put|place|insert)\s+", msg_low))
+    starts_add = bool(_CART_LEAD_IN.match(msg_low))
     if not (has_cart_kw or starts_add):
         return None
     if not re.search(r"\b(add|put|place|insert|buy)\b", msg_low):
         return None
 
-    qty = 1
-    cleaned = _CART_LEAD_IN.sub("", msg)
-    cleaned = _CART_TRAILING.sub("", cleaned)
-    m_lead_qty = re.match(r"^\s*(\d+)\s*(?:x|units?|pieces?|pcs?|items?|of)?\s+(.+)$", cleaned, re.IGNORECASE)
-    if m_lead_qty:
-        qty = int(m_lead_qty.group(1))
-        cleaned = m_lead_qty.group(2).strip()
-    else:
-        m_verb_qty = re.search(r"^(?:can you\s+)?(?:please\s+)?(?:add|put)\s+(\d+)\s+(.+)$", msg_low)
-        if m_verb_qty:
-            qty = int(m_verb_qty.group(1))
-            cleaned = _CART_TRAILING.sub("", m_verb_qty.group(2)).strip()
-        else:
-            m_mid_qty = re.search(r"\b(\d+)\s*(?:x|units?|pieces?|pcs?|items?|of)?\b", cleaned)
-            if m_mid_qty:
-                qty = int(m_mid_qty.group(1))
-                cleaned = re.sub(r"\b" + m_mid_qty.group(1) + r"\s*(?:x|units?|pieces?|pcs?|items?|of)?\b", "", cleaned, flags=re.IGNORECASE).strip()
-
-    cleaned = _LEADING_ARTICLE.sub("", cleaned).strip(" .,!?")
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    if not cleaned or cleaned.lower() in ("to cart", "cart", "it", "this"):
+    cleaned, qty = intent_classifier.parse_cart_product_and_qty(msg, is_remove=False, default_qty=1)
+    if not cleaned:
         return None
-    return cleaned, qty
+    return cleaned, (qty if qty is not None else 1)
 
 
-_CART_REMOVE_LEAD_IN = re.compile(
-    r"^(?:can you\s+)?(?:could you\s+)?(?:please\s+)?(?:remove|delete|take\s+out|take|drop|discard)\s+",
-    re.IGNORECASE,
-)
-_CART_REMOVE_TRAILING = re.compile(
-    r"\s+(?:from|out\s+of|off|out|in)?\s*(?:my|the)?\s*(?:cart|bag|basket)\s*$",
-    re.IGNORECASE,
-)
+_CART_REMOVE_LEAD_IN = intent_classifier._CART_REMOVE_LEAD_IN
+_CART_REMOVE_TRAILING = intent_classifier._CART_REMOVE_TRAILING
 
 
 def _is_remove_from_cart(message: str) -> tuple[str, int | None] | None:
@@ -523,31 +492,10 @@ def _is_remove_from_cart(message: str) -> tuple[str, int | None] | None:
     msg_low = msg.lower()
     if any(q in msg_low for q in ["how to", "how do i", "can i remove", "why"]):
         return None
-    if not re.search(r"\b(remove|delete|take\s+out|take|drop|discard)\b", msg_low):
-        return None
-    has_cart_kw = bool(re.search(r"\b(cart|bag|basket)\b", msg_low))
-    starts_remove = bool(_CART_REMOVE_LEAD_IN.match(msg_low))
-    if not (has_cart_kw or starts_remove):
+    if not intent_classifier._is_remove_from_cart_query(msg_low):
         return None
 
-    qty = None
-    m_qty = re.search(r"\b(\d+)\s*(?:x|units?|pieces?|pcs?|items?|of)?\b", msg_low)
-    cleaned = _CART_REMOVE_LEAD_IN.sub("", msg)
-    cleaned = _CART_REMOVE_TRAILING.sub("", cleaned)
-    m_lead_qty = re.match(r"^\s*(\d+)\s*(?:x|units?|pieces?|pcs?|items?|of)?\s+(.+)$", cleaned, re.IGNORECASE)
-    if m_lead_qty:
-        qty = int(m_lead_qty.group(1))
-        cleaned = m_lead_qty.group(2).strip()
-    elif m_qty:
-        m_verb_qty = re.search(r"^(?:can you\s+)?(?:please\s+)?(?:remove|delete|take\s+out|take)\s+(\d+)\s+(.+)$", msg_low)
-        if m_verb_qty:
-            qty = int(m_verb_qty.group(1))
-            cleaned = _CART_REMOVE_TRAILING.sub("", m_verb_qty.group(2)).strip()
-
-    cleaned = _LEADING_ARTICLE.sub("", cleaned).strip(" .,!?")
-    if not cleaned or cleaned.lower() in ("from cart", "from my cart", "from", "cart", "it", "this", "item", "that"):
-        return "", qty
-    return cleaned, qty
+    return intent_classifier.parse_cart_product_and_qty(msg, is_remove=True, default_qty=None)
 
 
 def _is_clear_cart(message: str) -> bool:
@@ -920,9 +868,13 @@ async def _resolve_product(store, text: str):
     if not wanted_norm or wanted in ("it", "this", "that", "to", "cart", "item", "product", "one", "these", "those", "them"):
         return None, None
 
-    # 1. Try finding direct product via _find_store_product first
+    clean_q, size_hint, color_hint = shopify_actions._extract_variant_hints(text)
+
+    # 1. Try finding direct product via strict word/category/variant-aware _find_store_product first
     try:
-        prod, variant, in_stock, _ = await shopify_actions._find_store_product(store, text)
+        prod, variant, in_stock, _ = await shopify_actions._find_store_product(
+            store, clean_q, size=size_hint, color=color_hint
+        )
         if prod and variant:
             card = _product_card(prod, store)
             card["id"] = str(_as_variant_id(variant.get("id")))
@@ -932,49 +884,59 @@ async def _resolve_product(store, text: str):
     except Exception as e:
         print(f"chatbot_widget: _resolve_product _find_store_product error: {e!r}")
 
-    found, by_meaning = await _catalog_search_ex(store, text)
-    if not found:
+    found, by_meaning = await _catalog_search_ex(store, clean_q)
+    # Never add arbitrary semantic-only guesses to the cart when exact product lookup failed
+    if not found or by_meaning:
         return None, None
 
-    # Clean tokens and distinctive tokens from user text
-    tokens = shopify_actions._clean_search_tokens(text)
-    distinctive_tokens = [t for t in tokens if t.lower() not in shopify_actions._GENERIC_CAT_WORDS and len(t) >= 2]
-    if not distinctive_tokens and tokens:
-        distinctive_tokens = tokens
+    clean_wanted = clean_q.strip().lower()
+    clean_wanted_norm = re.sub(r"[^a-z0-9]+", "", re.sub(r"\bt[\s\-]?shirts?\b", "tshirt", clean_wanted))
 
     # 1. Exact title or normalized match
     for p in found:
         p_name = p.get("name", "").lower()
-        p_norm = re.sub(r"[^a-z0-9]+", "", p_name)
-        if p_name == wanted or p_norm == wanted_norm:
+        p_norm = re.sub(r"[^a-z0-9]+", "", re.sub(r"\bt[\s\-]?shirts?\b", "tshirt", p_name))
+        if p_name == clean_wanted or p_norm == clean_wanted_norm:
             return p, None
 
-    # 2. Strict distinctive token matching: candidate MUST match distinctive tokens
-    matching_candidates = []
+    # 2. Strict category + ALL distinctive token word-boundary matching + score ranking
+    q_cats = shopify_actions._detect_category_groups(clean_q)
+    tokens = shopify_actions._clean_search_tokens(clean_q)
+    distinctive_tokens = [
+        t for t in tokens
+        if t.lower() not in shopify_actions._GENERIC_CAT_WORDS and len(t) >= 2 and t.lower() != "t"
+    ]
+    if not distinctive_tokens and tokens:
+        distinctive_tokens = tokens
+
+    scored_candidates = []
     for p in found:
-        p_name = p.get("name", "").lower()
-        p_words = set(re.findall(r"[a-z0-9]+", p_name))
-        p_norm = re.sub(r"[^a-z0-9]+", "", p_name)
+        p_name = p.get("name", "")
+        p_cats = shopify_actions._detect_category_groups(p_name)
+        if shopify_actions._categories_conflict(q_cats, p_cats):
+            continue
+        p_words = set(shopify_actions._normalize_garment_words(p_name))
 
         if distinctive_tokens:
-            matched_dt = False
-            for dt in distinctive_tokens:
-                dt_clean = dt.lower()
-                dt_sing = dt_clean[:-1] if dt_clean.endswith("s") and len(dt_clean) > 3 else dt_clean
-                if dt_clean in p_norm or any(pw == dt_clean or pw == dt_sing or pw.startswith(dt_sing) for pw in p_words):
-                    matched_dt = True
-                    break
-                if any(difflib.SequenceMatcher(None, dt_clean, pw).ratio() >= 0.78 for pw in p_words if len(pw) >= 3):
-                    matched_dt = True
-                    break
-            if matched_dt:
-                matching_candidates.append(p)
+            if not all(shopify_actions._token_word_match(dt, p_words, allow_fuzzy=True) > 0 for dt in distinctive_tokens):
+                continue
         else:
-            if wanted_norm in p_norm or difflib.SequenceMatcher(None, wanted_norm, p_norm).ratio() >= 0.75:
-                matching_candidates.append(p)
+            p_norm = re.sub(r"[^a-z0-9]+", "", re.sub(r"\bt[\s\-]?shirts?\b", "tshirt", p_name.lower()))
+            if clean_wanted_norm not in p_norm:
+                continue
 
-    if matching_candidates:
-        return matching_candidates[0], matching_candidates
+        match_score = sum(
+            shopify_actions._token_word_match(tok, p_words, allow_fuzzy=True)
+            for tok in (shopify_actions._normalize_garment_words(clean_q) or tokens)
+        )
+        # Prefer closer-length exact titles on ties
+        extra_pen = max(0, len(p_words) - len(distinctive_tokens)) * 0.05
+        scored_candidates.append((match_score - extra_pen, p))
+
+    if scored_candidates:
+        scored_candidates.sort(key=lambda x: x[0], reverse=True)
+        ordered = [item[1] for item in scored_candidates]
+        return ordered[0], ordered
 
     return None, None
 
@@ -1192,25 +1154,148 @@ def _add_to_cart_result(product: dict, quantity: int, language: str, message: st
     }
 
 
-def _remove_from_cart_result(product_name: str, variant_id: any, quantity: int | None, language: str, message: str) -> dict:
+def _remove_from_cart_result(
+    product_name: str,
+    variant_id: any,
+    quantity: int | None,
+    language: str,
+    message: str,
+    remaining_quantity: int = 0,
+    remove_quantity: int | None = None,
+) -> dict:
     qty_text = f"{quantity}x " if quantity else ""
+    if remaining_quantity and remaining_quantity > 0 and quantity:
+        fallback = f"Removed {qty_text}'{product_name}' from your cart ({remaining_quantity} remaining)."
+        reply = _safe_reply(
+            "remove_item",
+            {"removed": product_name, "quantity_removed": quantity, "remaining_quantity": remaining_quantity},
+            language,
+            message,
+            fallback=fallback,
+        )
+        action_dict = {
+            "type": "cart_set_quantity",
+            "product_name": product_name,
+            "quantity": int(remaining_quantity),
+        }
+        if variant_id:
+            action_dict["variant_id"] = _as_variant_id(variant_id)
+        return {
+            "status": "done", "reply": reply, "language": language,
+            "intent": "cart_management", "action": "remove_item",
+            "quantity_removed": quantity,
+            "remaining_quantity": int(remaining_quantity),
+            "widget_action": action_dict,
+            "message_type": "action",
+            "is_action": True,
+        }
+
     fallback = f"Removed {qty_text}'{product_name}' from your cart."
-    reply = _safe_reply(
-        "remove_item", {"removed": product_name, "quantity": quantity}, language, message,
-        fallback=fallback,
-    )
+    reply_payload = {"removed": product_name, "quantity": quantity}
+    if quantity and remove_quantity:
+        reply_payload["quantity_removed"] = quantity
+    else:
+        reply_payload["quantity_removed"] = quantity
+        reply_payload["remaining_quantity"] = 0
+    reply = _safe_reply("remove_item", reply_payload, language, message, fallback=fallback)
     action_dict = {"type": "cart_remove", "product_name": product_name}
     if variant_id:
         action_dict["variant_id"] = _as_variant_id(variant_id)
     if quantity:
         action_dict["quantity"] = quantity
+    if remove_quantity and remove_quantity > 0:
+        action_dict["remove_quantity"] = int(remove_quantity)
     return {
         "status": "done", "reply": reply, "language": language,
         "intent": "cart_management", "action": "remove_item",
+        "quantity_removed": quantity or 1,
+        "remaining_quantity": 0,
         "widget_action": action_dict,
         "message_type": "action",
         "is_action": True,
     }
+
+
+async def _resolve_cart_removal(
+    store,
+    term: str,
+    quantity: int | None,
+    cart_data: dict | None,
+    language: str,
+    message: str,
+) -> dict:
+    """Resolves a cart item removal against live cart_data (and store catalog if needed),
+    reducing quantity with cart_set_quantity when units remain rather than removing all units."""
+    product_name = str(term or "").strip()
+    variant_id = None
+    cart_items = (cart_data or {}).get("items") or []
+
+    # 1. Check current cart items first using robust normalized & token matching
+    matched_line = None
+    if cart_items:
+        matched_line = shopify_actions._find_line({"items": cart_items}, product_name)
+        if not matched_line and not product_name and len(cart_items) == 1:
+            matched_line = cart_items[0]
+
+    # 2. If not matched by text in cart_items (or to obtain canonical variant_id), resolve from catalog
+    if not matched_line or not (matched_line.get("variant_id") or matched_line.get("id")):
+        if product_name:
+            product, options = await _resolve_product(store, product_name)
+            if not product and options:
+                product = options[0]
+            if not product:
+                clean_q, size_hint, color_hint = shopify_actions._extract_variant_hints(product_name)
+                prod, var, _, _ = await shopify_actions._find_store_product(
+                    store, clean_q, size=size_hint, color=color_hint
+                )
+                if prod and var:
+                    product_name = prod.get("title") or product_name
+                    variant_id = var.get("id")
+            elif product:
+                product_name = product.get("name") or product_name
+                variant_id = product.get("id")
+
+            # Re-check cart_items by resolved variant_id & canonical title!
+            if not matched_line and cart_items:
+                matched_line = shopify_actions._find_line(
+                    {"items": cart_items}, product_name, variant_id=variant_id
+                )
+
+    current_qty = None
+    if matched_line:
+        product_name = (
+            matched_line.get("product_title")
+            or matched_line.get("name")
+            or matched_line.get("title")
+            or product_name
+        )
+        variant_id = matched_line.get("variant_id") or matched_line.get("id") or variant_id
+        try:
+            current_qty = int(matched_line.get("quantity") or 0)
+        except (TypeError, ValueError):
+            current_qty = None
+
+    # Partial removal: requested qty < current_qty -> set remaining qty instead of deleting all!
+    if current_qty and quantity is not None and 0 < quantity < current_qty:
+        remaining = current_qty - quantity
+        return _remove_from_cart_result(
+            product_name, variant_id, quantity, language, message, remaining_quantity=remaining
+        )
+
+    # Full removal (either quantity is None, quantity >= current_qty, or cart_data wasn't provided)
+    # If cart line wasn't known on server and caller specified a quantity, also pass remove_quantity
+    # so the storefront widget JS subtracts from live /cart.js instead of wiping all units.
+    failsafe_remove_qty = quantity if (not matched_line and quantity and quantity > 0) else None
+    removed_amt = current_qty if (current_qty and (quantity is None or quantity >= current_qty)) else quantity
+    return _remove_from_cart_result(
+        product_name,
+        variant_id,
+        removed_amt,
+        language,
+        message,
+        remaining_quantity=0,
+        remove_quantity=failsafe_remove_qty,
+    )
 
 
 def _ask(key: str, ptype: str, instruction: str, language: str, message: str, fallback: str, **extra) -> dict:
@@ -1219,7 +1304,7 @@ def _ask(key: str, ptype: str, instruction: str, language: str, message: str, fa
     return {"status": "done", "reply": reply, "language": language}
 
 
-async def _handle_followup(store, shop: str, key: str, pending: dict, message: str, session_id: str) -> dict | None:
+async def _handle_followup(store, shop: str, key: str, pending: dict, message: str, session_id: str, cart_data: dict | None = None) -> dict | None:
     ptype = pending["type"]
     language = pending.get("language", "en")
     asked = pending.get("asked", 1)
@@ -1339,19 +1424,25 @@ async def _handle_followup(store, shop: str, key: str, pending: dict, message: s
     intent, action = "cart_management", ("remove_item" if is_remove else "add_item")
 
     if is_remove:
-        name = extract_search_term(message) or message.strip()
-        var_id = None
-        prod, _ = await _resolve_product(store, name)
-        if prod:
-            name = prod.get("name") or name
-            var_id = prod.get("id")
-        result = _remove_from_cart_result(name, var_id, None, language, message)
-        _log(shop, message, "done", intent, action, {"product_name_or_id": name}, result["reply"])
+        pending_qty = (pending.get("entities") or {}).get("quantity")
+        cleaned_rem, parsed_rem_qty = intent_classifier.parse_cart_product_and_qty(
+            message, is_remove=True, default_qty=pending_qty
+        )
+        name = cleaned_rem or extract_search_term(message) or message.strip()
+        qty_rem = parsed_rem_qty if parsed_rem_qty is not None else pending_qty
+        result = await _resolve_cart_removal(store, name, qty_rem, cart_data, language, message)
+        _log(shop, message, "done", intent, action, {"product_name_or_id": result.get("widget_action", {}).get("product_name", name), "quantity": qty_rem}, result["reply"])
         return result
 
-    product, options = await _resolve_product(store, message)
+    pending_add_qty = (pending.get("entities") or {}).get("quantity")
+    cleaned_add, parsed_add_qty = intent_classifier.parse_cart_product_and_qty(
+        message, is_remove=False, default_qty=(int(pending_add_qty) if pending_add_qty else 1)
+    )
+    add_query = cleaned_add or message.strip()
+    product, options = await _resolve_product(store, add_query)
     if not product:
-        prod, var, in_stk, _ = await shopify_actions._find_store_product(store, message)
+        clean_q, size_hint, color_hint = shopify_actions._extract_variant_hints(add_query)
+        prod, var, in_stk, _ = await shopify_actions._find_store_product(store, clean_q, size=size_hint, color=color_hint)
         if prod and var:
             product = _product_card(prod, store)
             product["id"] = str(_as_variant_id(var.get("id")))
@@ -1362,7 +1453,7 @@ async def _handle_followup(store, shop: str, key: str, pending: dict, message: s
             reply = f"'{product['name']}' is currently out of stock. Would you like me to notify you when it's back in stock or suggest similar items?"
             _log(shop, message, "out_of_stock", intent, action, {"product_name_or_id": product["name"]}, reply)
             return {"status": "out_of_stock", "reply": reply, "language": language}
-        quantity = int((pending.get("entities") or {}).get("quantity") or 1)
+        quantity = int(parsed_add_qty or pending_add_qty or 1)
         result = _add_to_cart_result(product, quantity, language, message)
         _SESSION_LAST_PRODUCT[(shop, session_id)] = product
         _log(shop, message, "done", intent, action, {"product_name_or_id": product["name"]}, result["reply"])
@@ -1509,7 +1600,7 @@ async def _chat_impl(req: ChatRequest):
         PENDING.pop(key, None)
         if pending.get("type", "confirm") != "confirm":
             try:
-                followup = await _handle_followup(store, req.shop, key, pending, message, req.session_id)
+                followup = await _handle_followup(store, req.shop, key, pending, message, req.session_id, cart_data=req.cart_data)
             except Exception as e:
                 _span_error(str(e))
                 print(f"chatbot_widget: follow-up error: {e!r}")
@@ -1996,8 +2087,21 @@ async def _chat_impl(req: ChatRequest):
         # 3. Direct Cart Management
         if (intent, action) == ("cart_management", "add_item"):
             term = entities.get("product_name_or_id")
-            if not term:
-                term = extract_search_term(message)
+            if term:
+                parsed_t, parsed_q = intent_classifier.parse_cart_product_and_qty(
+                    str(term), is_remove=False, default_qty=int(entities.get("quantity") or 1)
+                )
+                term = parsed_t
+                if parsed_q and (not entities.get("quantity") or int(entities.get("quantity") or 1) == 1):
+                    entities["quantity"] = parsed_q
+            else:
+                parsed_msg_t, parsed_msg_q = intent_classifier.parse_cart_product_and_qty(
+                    message, is_remove=False, default_qty=int(entities.get("quantity") or 1)
+                )
+                term = parsed_msg_t or extract_search_term(message)
+                if parsed_msg_q and (not entities.get("quantity") or int(entities.get("quantity") or 1) == 1):
+                    entities["quantity"] = parsed_msg_q
+
             if term and str(term).strip().lower() in ("it", "this", "that", "these", "those", "them", "to", "one", "item", "product", "the product", "this product", "to cart", "cart", "in cart", "the item"):
                 term = ""
 
@@ -2007,30 +2111,33 @@ async def _chat_impl(req: ChatRequest):
                 if last_prod and (last_prod.get("id") or last_prod.get("name") or last_prod.get("title")):
                     term = last_prod.get("name") or last_prod.get("title")
 
-            if term:
-                m_qty = re.match(r"^(\d+)\s*(?:x|units?|pieces?|items?|pcs?|of)?\s+(.+)$", str(term).strip(), re.IGNORECASE)
-                if m_qty:
-                    entities["quantity"] = int(m_qty.group(1))
-                    term = m_qty.group(2).strip()
             if not entities.get("quantity") or int(entities.get("quantity") or 1) == 1:
-                m_msg = re.search(r"\b(?:add|put|buy|get)\s+(\d+)\b", message, re.IGNORECASE)
+                m_msg = re.search(r"\b(?:add|put|buy|get)\s+(\d+)(?!\s*%)\b", message, re.IGNORECASE)
                 if not m_msg:
-                    m_msg = re.search(r"\b(\d+)\s*(?:units?|pieces?|items?|pcs?|qty)\b", message, re.IGNORECASE)
+                    m_msg = re.search(r"\b(\d+)\s*(?:units?|pieces?|items?|pcs?|qty|quantity)\b", message, re.IGNORECASE)
                 if m_msg:
                     entities["quantity"] = int(m_msg.group(1))
                     if term:
-                        term = re.sub(r"^\b" + m_msg.group(1) + r"\b\s*", "", str(term)).strip()
+                        term = re.sub(
+                            r"^\b" + re.escape(m_msg.group(1)) + r"\b\s*(?:x\b|units?\b|pieces?\b|pcs?\b|items?\b)?(?:\s+of\b)?\s*",
+                            "",
+                            str(term),
+                            flags=re.IGNORECASE,
+                        ).strip()
 
             if not term:
                 out = _ask(key, "await_item", "Ask the shopper which item they would like to add to their cart.",
                            language, message, "Sure — which item would you like to add to your cart?", asked=1)
                 _log(req.shop, message, "awaiting_item", intent, action, None, out["reply"])
                 return out
-            quantity = int(entities.get("quantity") or 1)
+            quantity = max(1, int(entities.get("quantity") or 1))
             product, options = await _resolve_product(store, str(term))
 
             if not product:
-                prod, var, in_stk, _ = await shopify_actions._find_store_product(store, str(term))
+                clean_q, size_hint, color_hint = shopify_actions._extract_variant_hints(str(term))
+                prod, var, in_stk, _ = await shopify_actions._find_store_product(
+                    store, clean_q, size=size_hint, color=color_hint
+                )
                 if prod and var:
                     product = _product_card(prod, store)
                     product["id"] = str(_as_variant_id(var.get("id")))
@@ -2080,60 +2187,51 @@ async def _chat_impl(req: ChatRequest):
             return result
 
         if (intent, action) == ("cart_management", "remove_item"):
+            has_entity_name = "product_name_or_id" in entities
             term = entities.get("product_name_or_id")
-            if not term:
-                term = extract_search_term(message)
             if term:
-                m_qty = re.match(r"^(\d+)\s*(?:x|units?|pieces?|items?|pcs?|of)?\s+(.+)$", str(term).strip(), re.IGNORECASE)
-                if m_qty:
-                    entities["quantity"] = int(m_qty.group(1))
-                    term = m_qty.group(2).strip()
-            if not entities.get("quantity"):
-                m_msg = re.search(r"\b(?:remove|delete|take\s+out|take\s+off|drop)\s+(\d+)\b", message, re.IGNORECASE)
-                if not m_msg:
-                    m_msg = re.search(r"\b(\d+)\s*(?:units?|pieces?|items?|pcs?|qty)\b", message, re.IGNORECASE)
-                if m_msg:
-                    entities["quantity"] = int(m_msg.group(1))
-                    if term:
-                        term = re.sub(r"^\b" + m_msg.group(1) + r"\b\s*", "", str(term)).strip()
+                parsed_rt, parsed_rq = intent_classifier.parse_cart_product_and_qty(
+                    str(term), is_remove=True, default_qty=entities.get("quantity")
+                )
+                term = parsed_rt
+                if parsed_rq is not None and not entities.get("quantity"):
+                    entities["quantity"] = parsed_rq
+            elif not has_entity_name:
+                parsed_rt, parsed_rq = intent_classifier.parse_cart_product_and_qty(
+                    message, is_remove=True, default_qty=entities.get("quantity")
+                )
+                term = parsed_rt
+                if parsed_rq is not None and not entities.get("quantity"):
+                    entities["quantity"] = parsed_rq
+            else:
+                term = ""
 
-            if not term:
-                out = _ask(key, "await_remove_item", "Ask the shopper which item they would like to remove from their cart.",
-                           language, message, "Sure — which item would you like to remove from your cart?", asked=1)
+            if not entities.get("quantity"):
+                _, msg_rq = intent_classifier.parse_cart_product_and_qty(message, is_remove=True, default_qty=None)
+                if msg_rq:
+                    entities["quantity"] = msg_rq
+
+            cart_data = req.cart_data or {}
+            cart_items = cart_data.get("items") or []
+            quantity = int(entities["quantity"]) if entities.get("quantity") is not None else None
+
+            if not term and len(cart_items) != 1:
+                out = _ask(
+                    key,
+                    "await_remove_item",
+                    "Ask the shopper which item they would like to remove from their cart.",
+                    language,
+                    message,
+                    "Sure — which item would you like to remove from your cart?",
+                    asked=1,
+                    entities={"quantity": quantity} if quantity else {},
+                )
                 _log(req.shop, message, "awaiting_item", intent, action, None, out["reply"])
                 return out
 
-            quantity = entities.get("quantity")
-            product_name = str(term).strip()
-            variant_id = None
-
-            # 1. First check if it matches an item in current cart_data
-            cart_data = req.cart_data or {}
-            cart_items = cart_data.get("items") or []
-            needle = product_name.lower()
-            for it in cart_items:
-                title = (it.get("product_title") or it.get("title") or it.get("name") or "").lower()
-                if needle in title or title in needle:
-                    product_name = it.get("product_title") or it.get("title") or it.get("name") or product_name
-                    variant_id = it.get("variant_id") or it.get("id")
-                    break
-
-            # 2. If not found in cart_data, resolve from store catalog
-            if not variant_id:
-                product, options = await _resolve_product(store, str(term))
-                if not product and options:
-                    product = options[0]
-                if not product:
-                    prod, var, _, _ = await shopify_actions._find_store_product(store, str(term))
-                    if prod and var:
-                        product_name = prod.get("title") or product_name
-                        variant_id = var.get("id")
-                elif product:
-                    product_name = product.get("name") or product_name
-                    variant_id = product.get("id")
-
-            result = _remove_from_cart_result(product_name, variant_id, quantity, language, message)
-            _log(req.shop, message, "done", intent, action, {**entities, "product_name_or_id": product_name, "quantity": quantity}, result["reply"])
+            result = await _resolve_cart_removal(store, str(term or ""), quantity, cart_data, language, message)
+            final_name = result.get("widget_action", {}).get("product_name") or str(term or "")
+            _log(req.shop, message, "done", intent, action, {**entities, "product_name_or_id": final_name, "quantity": quantity}, result["reply"])
             return result
 
         # 4. Warranty Claim
@@ -4133,7 +4231,7 @@ WIDGET_JS = r"""
   }
 
   function refreshCartBadge() {
-    fetch("/cart.js").then(function (r) { return r.json(); }).then(function (cart) {
+    fetch("/cart.js", { cache: "no-store" }).then(function (r) { return r.json(); }).then(function (cart) {
       updateCartState(cart);
     }).catch(function () {});
   }
@@ -4214,36 +4312,62 @@ WIDGET_JS = r"""
       });
   }
 
-  function cartChangeItem(action, quantity) {
-    fetch("/cart.js").then(function (r) { return r.json(); }).then(function (cart) {
-      var targetLine = null;
+  function cartChangeItem(action, quantity, removeQuantity) {
+    fetch("/cart.js", { cache: "no-store" }).then(function (r) { return r.json(); }).then(function (cart) {
+      var items = (cart && cart.items) || [];
+      var targetIdx = -1;
       if (action.variant_id) {
-        for (var i = 0; i < cart.items.length; i++) {
-          if (String(cart.items[i].variant_id) === String(action.variant_id)) {
-            targetLine = i + 1; break;
+        var targetVid = String(action.variant_id).split(":").shift().replace(/\D+/g, "");
+        for (var i = 0; i < items.length; i++) {
+          var itemVid = String(items[i].variant_id || items[i].id || "").split(":").shift().replace(/\D+/g, "");
+          if (targetVid && itemVid === targetVid) {
+            targetIdx = i; break;
           }
         }
       }
-      if (!targetLine && action.product_name) {
-        var needle = action.product_name.toLowerCase();
-        for (var j = 0; j < cart.items.length; j++) {
-          if (cart.items[j].product_title.toLowerCase().indexOf(needle) !== -1) {
-            targetLine = j + 1; break;
+      if (targetIdx === -1 && action.product_name) {
+        var needle = String(action.product_name).toLowerCase().trim();
+        var normNeedle = needle.replace(/t[\s\-]?shirts?/g, "tshirt");
+        for (var j = 0; j < items.length; j++) {
+          var title = String(items[j].product_title || items[j].title || "").toLowerCase();
+          var normTitle = title.replace(/t[\s\-]?shirts?/g, "tshirt");
+          if (title.indexOf(needle) !== -1 || normTitle.indexOf(normNeedle) !== -1) {
+            targetIdx = j; break;
+          }
+        }
+        if (targetIdx === -1) {
+          var tokens = normNeedle.replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter(Boolean);
+          if (tokens.length > 0) {
+            for (var k = 0; k < items.length; k++) {
+              var cand = String(items[k].product_title || items[k].title || "").toLowerCase().replace(/t[\s\-]?shirts?/g, "tshirt");
+              var allHit = tokens.every(function (t) { return cand.indexOf(t) !== -1; });
+              if (allHit) { targetIdx = k; break; }
+            }
           }
         }
       }
-      if (targetLine) {
+      if (targetIdx !== -1) {
+        var curQty = Number(items[targetIdx].quantity) || 0;
+        var nextQty = (removeQuantity && removeQuantity > 0)
+          ? Math.max(0, curQty - removeQuantity)
+          : (quantity !== null && quantity !== undefined ? Number(quantity) : 0);
         fetch("/cart/change.js", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ line: targetLine, quantity: quantity })
-        }).then(function () { notifyCartUpdate(); });
+          headers: { "Content-Type": "application/json", "Accept": "application/json" },
+          body: JSON.stringify({ line: targetIdx + 1, quantity: nextQty })
+        })
+          .then(function (res) { return res.json(); })
+          .then(function (updatedCart) {
+            if (updatedCart && updatedCart.items) updateCartState(updatedCart);
+            notifyCartUpdate();
+          })
+          .catch(function () { notifyCartUpdate(); });
       }
     }).catch(function () {});
   }
 
   function cartView() {
-    fetch("/cart.js").then(function (r) { return r.json(); }).then(function (cart) {
+    fetch("/cart.js", { cache: "no-store" }).then(function (r) { return r.json(); }).then(function (cart) {
       updateCartState(cart);
       if (!cart.items || !cart.items.length) {
         addBubble("Your cart is currently empty.", "bot");
@@ -4276,10 +4400,14 @@ WIDGET_JS = r"""
         cartAddAll(action.items || []);
         break;
       case "cart_remove":
-        cartChangeItem(action, 0);
+        if (action.remove_quantity && Number(action.remove_quantity) > 0) {
+          cartChangeItem(action, null, Number(action.remove_quantity));
+        } else {
+          cartChangeItem(action, 0, null);
+        }
         break;
       case "cart_set_quantity":
-        cartChangeItem(action, action.quantity || 1);
+        cartChangeItem(action, action.quantity !== undefined ? Number(action.quantity) : 1, null);
         break;
       case "cart_view":
         cartView();
@@ -4577,7 +4705,7 @@ WIDGET_JS = r"""
     micBtn.classList.remove("has-text");
 
     var typingEl = addBubble("typing\u2026", "bot typing");
-    var getCart = fetch("/cart.js")
+    var getCart = fetch("/cart.js", { cache: "no-store" })
       .then(function (r) { return r.json(); })
       .then(function (c) { updateCartState(c); return c; })
       .catch(function () { return lastKnownCart; });

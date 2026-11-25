@@ -643,16 +643,66 @@ def _summarize_cart(cart: dict | None) -> dict:
     }
 
 
-def _find_line(cart_summary: dict, product_query: str) -> dict | None:
+def _norm_variant_key(val) -> str:
+    s = str(val or "").strip()
+    if "/" in s:
+        s = s.rstrip("/").split("/")[-1]
+    if ":" in s:
+        s = s.split(":")[0]
+    return s
+
+
+def _find_line(cart_summary: dict, product_query: str, variant_id: any = None) -> dict | None:
     if not isinstance(cart_summary, dict):
         return None
+    items = cart_summary.get("items") or []
+    if not items:
+        return None
+
+    target_vid = _norm_variant_key(variant_id)
+    if target_vid:
+        for item in items:
+            ivid = _norm_variant_key(item.get("variant_id") or item.get("id"))
+            if ivid and ivid == target_vid:
+                return item
+
     needle = (product_query or "").strip().lower()
     if not needle:
         return None
-    for item in cart_summary.get("items", []):
-        name = (item.get("name") or item.get("title") or item.get("product_title") or "").lower()
-        if needle in name or name in needle:
+
+    if needle.isdigit():
+        for item in items:
+            ivid = _norm_variant_key(item.get("variant_id") or item.get("id"))
+            ipid = _norm_variant_key(item.get("product_id"))
+            if needle in (ivid, ipid):
+                return item
+
+    def _norm_t(s: str) -> str:
+        s = re.sub(r"\bt[\s\-]?shirts?\b", "tshirt", (s or "").lower())
+        return re.sub(r"[^a-z0-9]+", "", s)
+
+    needle_norm = _norm_t(needle)
+    for item in items:
+        title = (item.get("product_title") or item.get("name") or item.get("title") or "").lower()
+        t_norm = _norm_t(title)
+        if needle in title or (needle_norm and t_norm and (needle_norm in t_norm or t_norm in needle_norm)):
             return item
+
+    q_words = set(_normalize_garment_words(needle)) - (_SEARCH_STOP_WORDS | {"cart", "bag", "basket"})
+    if q_words:
+        best_item = None
+        best_hits = 0
+        for item in items:
+            full_name = " ".join(
+                str(item.get(k) or "") for k in ("product_title", "name", "title", "variant_title")
+            )
+            i_words = set(_normalize_garment_words(full_name))
+            hits = sum(1 for qw in q_words if _token_word_match(qw, i_words, allow_fuzzy=True) > 0)
+            if hits == len(q_words) and hits > best_hits:
+                best_hits = hits
+                best_item = item
+        if best_item:
+            return best_item
     return None
 
 
@@ -976,7 +1026,7 @@ async def _resolve_variant(store, product_query: str) -> dict | None:
             "image": "",
         }
 
-    # 1. Use robust _find_store_product which handles fuzzy tokens and hyphen matching
+    # 1. Use robust _find_store_product which enforces strict word-level, category-safe & variant matching
     try:
         prod, variant, in_stock, _ = await _find_store_product(store, q_str)
         if prod and variant:
@@ -994,14 +1044,14 @@ async def _resolve_variant(store, product_query: str) -> dict | None:
     except Exception as e:
         print(f"[_resolve_variant] _find_store_product lookup error: {e!r}")
 
-    # 2. REST API fallback with normalized title matching
+    # 2. REST API exact-title normalized fallback ONLY (never loose substring matching across categories)
     try:
-        resp = await _get(store, "products.json", {"status": "active", "limit": 100})
+        resp = await _get(store, "products.json", {"status": "active", "limit": 250})
         if resp.status_code == 200:
-            needle_norm = re.sub(r"[^a-z0-9]+", "", q_str.lower())
+            needle_norm = re.sub(r"[^a-z0-9]+", "", re.sub(r"\bt[\s\-]?shirts?\b", "tshirt", q_str.lower()))
             for p in resp.json().get("products", []):
-                p_title_norm = re.sub(r"[^a-z0-9]+", "", (p.get("title") or "").lower())
-                if needle_norm and (needle_norm == p_title_norm or needle_norm in p_title_norm):
+                p_title_norm = re.sub(r"[^a-z0-9]+", "", re.sub(r"\bt[\s\-]?shirts?\b", "tshirt", (p.get("title") or "").lower()))
+                if needle_norm and needle_norm == p_title_norm:
                     variant = (p.get("variants") or [{}])[0]
                     return {
                         "product_id": p.get("id"),
@@ -1170,16 +1220,13 @@ async def remove_item(store, entities: dict, session_id: str) -> dict:
     if not current_summary and isinstance(entities.get("cart_data"), dict):
         current_summary = entities["cart_data"]
 
-    line = _find_line(current_summary, query) if current_summary else None
-    if not line and current_summary and variant_id:
-        for it in current_summary.get("items", []):
-            if str(it.get("variant_id") or it.get("id")) == str(variant_id):
-                line = it
-                break
+    line = _find_line(current_summary, query, variant_id=variant_id) if current_summary else None
 
     current_qty = int(line.get("quantity") or 1) if line else None
-    if line and (line.get("name") or line.get("product_title")):
-        product_name = line.get("name") or line.get("product_title")
+    if line and (line.get("product_title") or line.get("name") or line.get("title")):
+        product_name = line.get("product_title") or line.get("name") or line.get("title")
+        if line.get("variant_id") or line.get("id"):
+            variant_id = _norm_variant_key(line.get("variant_id") or line.get("id")) or variant_id
 
     # Partial quantity removal: e.g. "remove 1 unit of liquid" from 10 units -> new_qty = 9
     if current_qty and qty_to_remove is not None and 0 < qty_to_remove < current_qty:
@@ -1225,16 +1272,20 @@ async def remove_item(store, entities: dict, session_id: str) -> dict:
         data = await _storefront_query(store, mutation, {"cartId": cart_id, "lineIds": [line["line_id"]]})
         summary = _summarize_cart((data or {}).get("cartLinesRemove", {}).get("cart"))
 
+    action_payload = {
+        "type": "cart_remove",
+        "variant_id": variant_id,
+        "product_name": product_name,
+    }
+    if qty_to_remove and qty_to_remove > 0 and not line:
+        action_payload["remove_quantity"] = qty_to_remove
+
     return {
         "removed": product_name,
         "quantity_removed": qty_to_remove or current_qty or 1,
         "remaining_quantity": 0,
         "cart": summary or {"items": [], "item_count": 0, "total": "0.00"},
-        "widget_action": {
-            "type": "cart_remove",
-            "variant_id": variant_id,
-            "product_name": product_name,
-        },
+        "widget_action": action_payload,
     }
 
 
@@ -1483,7 +1534,12 @@ _SEARCH_STOP_WORDS = {
     "tell", "me", "about", "some", "do", "you", "have", "show", "get", "find",
     "looking", "for", "any", "please", "product", "products", "item", "items",
     "the", "a", "an", "what", "is", "are", "there", "i", "want", "to", "see",
-    "buy", "shop", "can", "could", "give"
+    "buy", "shop", "can", "could", "give",
+    "add", "put", "place", "insert", "remove", "delete", "cart", "basket",
+    "my", "our", "your", "of", "in", "into", "on", "at", "from", "with", "by",
+    "and", "or", "unit", "units", "piece", "pieces", "pcs", "qty", "quantity",
+    "size", "color", "colour", "available", "stock", "would", "like", "this",
+    "that", "these", "those", "it", "hey", "ok", "now",
 }
 
 _COMMON_TYPO_MAP = {
@@ -1830,70 +1886,256 @@ _GENERIC_CAT_WORDS = {
     "products", "clothes", "clothing", "apparel", "wear", "cloth", "garment"
 }
 
+_CATEGORY_KEYWORDS = {
+    "tshirt": {"tshirt", "tee", "tees"},
+    "shirt": {"shirt", "shirts"},
+    "hoodie": {"hoodie", "hoodies", "sweatshirt", "sweatshirts", "pullover", "pullovers"},
+    "shorts": {"shorts"},
+    "pants": {"pant", "pants", "trouser", "trousers", "jeans", "cargo", "cargos", "jogger", "joggers", "trackpant", "trackpants", "chino", "chinos"},
+    "beanie": {"beanie", "beanies", "cap", "caps", "hat", "hats"},
+    "jacket": {"jacket", "jackets", "coat", "coats", "blazer", "blazers", "windbreaker", "windbreakers"},
+    "crop_top": {"croptop", "croptops"},
+    "footwear": {"shoe", "shoes", "sneaker", "sneakers", "boot", "boots", "sandal", "sandals", "slides", "slipper", "slippers"},
+    "bag": {"bag", "bags", "tote", "totes", "backpack", "backpacks", "duffel", "duffels"},
+}
 
-def _evaluate_product_search_match(p: dict, query_str: str, tokens: list[str], distinctive_tokens: list[str]) -> tuple[bool, float]:
+_SIZE_SYNONYMS = {
+    "xs": {"xs", "extrasmall"},
+    "s": {"s", "small", "sm"},
+    "m": {"m", "medium", "med"},
+    "l": {"l", "large", "lg"},
+    "xl": {"xl", "extralarge"},
+    "xxl": {"xxl", "2xl"},
+    "xxxl": {"xxxl", "3xl"},
+}
+
+_COLOR_HINTS = {
+    "black", "white", "grey", "gray", "red", "blue", "navy", "green", "olive",
+    "beige", "brown", "tan", "khaki", "cream", "ivory", "pink", "purple",
+    "yellow", "orange", "maroon", "burgundy", "charcoal", "offwhite",
+}
+
+
+def _normalize_garment_words(text: str) -> list[str]:
+    """Splits text into lowercase words while unifying garment forms like 't-shirt' -> 'tshirt'."""
+    t = (text or "").lower()
+    t = re.sub(r"\bt[\s\-]+shirts?\b", "tshirt", t)
+    t = re.sub(r"\bt[\s\-]*shirts?\b", "tshirt", t)
+    t = re.sub(r"\bcrop[\s\-]+tops?\b", "croptop", t)
+    return re.findall(r"[a-z0-9]+", t)
+
+
+def _singularize_word(w: str) -> set[str]:
+    w = w.lower()
+    out = {w}
+    if w.endswith("s") and len(w) > 3:
+        out.add(w[:-1])
+    if w.endswith("ies") and len(w) > 4:
+        out.add(w[:-3] + "y")
+    mapped = _COMMON_TYPO_MAP.get(w)
+    if mapped:
+        out.update(_normalize_garment_words(mapped))
+    return out
+
+
+def _detect_category_groups(text: str) -> set[str]:
+    low = (text or "").lower()
+    words = set(_normalize_garment_words(low))
+    # Remove 'short' if it describes sleeve length rather than the bottom garment
+    cleaned_for_shorts = re.sub(r"\bshort[\s\-]?sleeves?\b", "", low)
+    if re.search(r"\bshorts\b", cleaned_for_shorts):
+        words.add("shorts")
+    groups = set()
+    for cat, kws in _CATEGORY_KEYWORDS.items():
+        if words & kws:
+            groups.add(cat)
+    # Remove crop_top clash if both crop_top and generic shirt were absent; wait 'crop top' -> croptop only
+    return groups
+
+
+def _categories_conflict(q_cats: set[str], p_cats: set[str], is_or_query: bool = False) -> bool:
+    if not q_cats or not p_cats or is_or_query:
+        return False
+    # Allow overlap; also allow 'shirt' <-> 'tshirt' compatibility unless exact family exists in scoring
+    expanded_q = set(q_cats)
+    if "shirt" in expanded_q:
+        expanded_q.add("tshirt")
+    if "tshirt" in expanded_q:
+        expanded_q.add("shirt")
+    return not bool(expanded_q & p_cats)
+
+
+def _token_word_match(tok: str, words: set[str], allow_fuzzy: bool = True) -> float:
+    """Returns word-boundary match strength in [0.0, 1.0]. Never matches unrelated substrings."""
+    tok_clean = tok.lower()
+    tok_variants = _singularize_word(tok_clean)
+    if "tshirt" in tok_variants or tok_clean in ("tee", "tees"):
+        tok_variants |= {"tshirt", "tee", "tees"}
+
+    all_word_forms = set()
+    for w in words:
+        all_word_forms.update(_singularize_word(w))
+        if w == "tshirt" or w in ("tee", "tees"):
+            all_word_forms |= {"tshirt", "tee", "tees"}
+
+    if tok_variants & all_word_forms:
+        return 1.0
+
+    # Prefix match only on >= 4 char words to prevent "in"/"on"/"cap"/"men" false positives
+    min_tok_sing = min(tok_variants, key=len)
+    if len(min_tok_sing) >= 4:
+        for w in words:
+            if w.startswith(min_tok_sing) and min_tok_sing != "short":
+                return 0.85
+
+    if allow_fuzzy and len(tok_clean) >= 5:
+        for w in words:
+            if len(w) >= 4:
+                sim = max(
+                    difflib.SequenceMatcher(None, tv, w).ratio()
+                    for tv in tok_variants
+                )
+                if sim >= 0.82:
+                    return 0.75
+    return 0.0
+
+
+def _extract_variant_hints(product_query: str) -> tuple[str, str, str]:
+    """Extracts explicit size/color hints while stripping 'size <val>' labels from the product search string."""
+    q = str(product_query or "").strip()
+    size_hint = ""
+    color_hint = ""
+
+    m_size = re.search(
+        r"\b(?:in\s+)?size\s*[:=\-]?\s*(xxxl|xxl|xl|xs|small|medium|large|s|m|l|\d{1,3})\b",
+        q,
+        re.IGNORECASE,
+    )
+    if m_size:
+        size_hint = m_size.group(1).strip().lower()
+        q = (q[:m_size.start()] + " " + q[m_size.end():]).strip()
+
+    q = re.sub(r"\s+", " ", q).strip(" .,!?")
+    for w in _normalize_garment_words(q):
+        if w in _COLOR_HINTS:
+            color_hint = w
+            break
+    return q or str(product_query or "").strip(), size_hint, color_hint
+
+
+def _evaluate_product_search_match(
+    p: dict,
+    query_str: str,
+    tokens: list[str],
+    distinctive_tokens: list[str],
+    require_all_distinctive: bool = False,
+) -> tuple[bool, float]:
     title = (p.get("title") or "").lower()
     handle = (p.get("handle") or "").lower()
     tags = str(p.get("tags") or "").lower()
     p_type = (p.get("product_type") or "").lower()
 
-    # Category conflict detection: e.g. "shorts" must not match "short sleeve" t-shirts/tops
+    is_or_query = bool(re.search(r"\bor\b", (query_str or "").lower()))
+
+    # Category conflict detection across all major garment/product categories
     tokens_low = [t.lower() for t in tokens]
+    q_cats = _detect_category_groups(query_str or " ".join(tokens_low))
+    p_cats = _detect_category_groups(f"{title} {p_type}")
+
     if "shorts" in tokens_low or "short" in tokens_low:
         is_top = any(tw in title or tw in p_type for tw in ["shirt", "t-shirt", "tee", "top", "hoodie", "jacket", "sweater", "sweatshirt", "pants", "cargo", "jeans", "trouser"])
         is_explicit_shorts = "shorts" in title or "shorts" in p_type or ("short" in title and "sleeve" not in title and "shirt" not in title)
         if is_top and not is_explicit_shorts:
             return False, 0.0
 
-    title_norm = re.sub(r"[^a-z0-9]+", "", title)
-    query_norm = re.sub(r"[^a-z0-9]+", "", (query_str or "").lower())
-    haystack_words = set(re.findall(r"[a-z0-9]+", f"{title} {handle} {tags} {p_type}"))
-    haystack_norm = re.sub(r"[^a-z0-9]+", "", f"{title}{handle}{tags}{p_type}")
+    if _categories_conflict(q_cats, p_cats, is_or_query=is_or_query):
+        return False, 0.0
 
-    # 1. Strict concise filter:
-    # If the user searched distinctive keywords (e.g. "silence"), require matching that keyword!
-    if distinctive_tokens:
-        matched_distinctive = False
-        for dt in distinctive_tokens:
-            dt_clean = dt.lower()
-            dt_sing = dt_clean[:-1] if dt_clean.endswith("s") and len(dt_clean) > 3 else dt_clean
-            dt_norm = re.sub(r"[^a-z0-9]+", "", dt_clean)
-            if dt_norm and (dt_norm in title_norm or dt_norm in handle or dt_norm in haystack_norm):
-                matched_distinctive = True
-                break
-            # If distinctive keyword is 'shorts', do not count 'short' from sleeve descriptions
+    title_words = set(_normalize_garment_words(title))
+    meta_words = set(_normalize_garment_words(f"{handle} {tags} {p_type}"))
+
+    # Collect variant option words so e.g. "Black Silence T-Shirt" matches if Black is a variant
+    var_parts = []
+    var_list = p.get("variants") or []
+    if isinstance(var_list, dict):
+        var_list = var_list.get("nodes", [])
+    for v in var_list or []:
+        if not isinstance(v, dict):
+            continue
+        for k in ("title", "option1", "option2", "option3"):
+            if v.get(k):
+                var_parts.append(str(v[k]))
+        for opt in v.get("selectedOptions") or []:
+            if isinstance(opt, dict) and opt.get("value"):
+                var_parts.append(str(opt["value"]))
+    variant_words = set(_normalize_garment_words(" ".join(var_parts)))
+
+    haystack_words = title_words | meta_words | variant_words
+    title_norm = re.sub(r"[^a-z0-9]+", "", "".join(_normalize_garment_words(title)))
+    query_norm = re.sub(r"[^a-z0-9]+", "", "".join(_normalize_garment_words(query_str)))
+    handle_norm = re.sub(r"[^a-z0-9]+", "", handle)
+
+    # Normalize distinctive tokens consistently with garment words (e.g. "t-shirt" -> "tshirt")
+    clean_dt = []
+    for dt in distinctive_tokens:
+        dt_l = dt.lower()
+        if dt_l == "t":
+            continue
+        clean_dt.append(dt_l)
+
+    if clean_dt:
+        dt_matches = []
+        for dt_clean in clean_dt:
             if dt_clean == "shorts" and "shorts" not in haystack_words:
+                dt_matches.append(False)
                 continue
-            if any(hw == dt_clean or hw == dt_sing or hw.startswith(dt_sing) for hw in haystack_words):
-                matched_distinctive = True
-                break
-            if any(difflib.SequenceMatcher(None, dt_clean, hw).ratio() >= 0.78 for hw in haystack_words if len(hw) >= 3):
-                matched_distinctive = True
-                break
-        if not matched_distinctive:
-            return False, 0.0
+            strength = _token_word_match(dt_clean, haystack_words, allow_fuzzy=True)
+            # Also match whole hyphen-collapsed word inside title_norm/handle_norm when length >= 4
+            dt_matches.append(strength > 0.0)
 
-    # 2. Relevance Scoring (Relevance dominates over in-stock status)
+        if require_all_distinctive and not is_or_query:
+            if not all(dt_matches):
+                return False, 0.0
+        else:
+            if not any(dt_matches):
+                return False, 0.0
+
+    # Relevance scoring: exact & title word matches strongly outweigh tags/variants
     score = 0.0
-    if query_norm and (query_norm == title_norm or query_norm == handle):
-        score += 200.0
-    elif query_norm and (query_norm in title_norm or title_norm in query_norm):
-        score += 150.0
-    elif tokens and all(t in title for t in tokens):
+    if query_norm and (query_norm == title_norm or query_norm == handle_norm):
+        score += 300.0
+    elif query_norm and title_norm and (query_norm in title_norm or title_norm in query_norm):
+        score += 180.0
+
+    norm_q_words = [w for w in _normalize_garment_words(query_str) if w not in _SEARCH_STOP_WORDS and len(w) >= 2]
+    eval_tokens = norm_q_words or tokens_low
+
+    matched_in_title = 0
+    for tok in eval_tokens:
+        t_strength = _token_word_match(tok, title_words, allow_fuzzy=True)
+        if t_strength > 0:
+            score += 60.0 * t_strength
+            matched_in_title += 1
+        elif _token_word_match(tok, meta_words, allow_fuzzy=True) > 0:
+            score += 20.0
+        elif _token_word_match(tok, variant_words, allow_fuzzy=False) > 0:
+            score += 18.0
+
+    if eval_tokens and matched_in_title == len(eval_tokens):
         score += 120.0
 
-    for tok in tokens:
-        tok_sing = tok[:-1] if tok.endswith("s") and len(tok) > 3 else tok
-        if tok in title or tok_sing in title:
-            score += 40.0
-        elif any(hw == tok or hw == tok_sing or hw.startswith(tok_sing) for hw in haystack_words):
-            score += 20.0
-        elif any(difflib.SequenceMatcher(None, tok, hw).ratio() >= 0.75 for hw in haystack_words if len(hw) >= 3):
-            score += 15.0
-
-    for dt in distinctive_tokens:
-        if dt in title:
+    for dt in clean_dt:
+        if _token_word_match(dt, title_words, allow_fuzzy=True) > 0:
             score += 35.0
+
+    # Exact category family alignment bonus
+    if q_cats and p_cats and (q_cats & p_cats):
+        score += 45.0
+
+    # Slight penalty for extra unrelated words in product title so exact names win over bundles/variants
+    if matched_in_title > 0:
+        extra_words = max(0, len(title_words) - matched_in_title)
+        score -= min(extra_words * 2.0, 20.0)
 
     return True, max(score, 1.0)
 
@@ -2617,18 +2859,28 @@ async def _find_store_product(store, product_query: str, size: str = "", color: 
     if not product_query:
         return None, None, False, False
 
+    raw_q = str(product_query).strip()
+    cleaned_q, inferred_size, inferred_color = _extract_variant_hints(raw_q)
+    effective_size = (size or inferred_size).lower().strip()
+    effective_color = (color or inferred_color).lower().strip()
+
+    all_products = []
+    catalog_checked = False
     try:
-        resp = await _get(store, "products.json", {"status": "active", "limit": 100})
-        if resp.status_code != 200:
-            return None, None, False, False
-        all_products = resp.json().get("products", [])
+        resp = await _get(store, "products.json", {"status": "active", "limit": 250})
+        if resp.status_code == 200:
+            all_products = resp.json().get("products", [])
+            catalog_checked = True
     except Exception:
+        pass
+
+    if not catalog_checked:
         return None, None, False, False
 
     if not all_products:
         return None, None, False, True
 
-    q_str = str(product_query).strip()
+    q_str = cleaned_q or raw_q
 
     # If numeric variant ID or product ID is given
     if q_str.isdigit():
@@ -2651,10 +2903,14 @@ async def _find_store_product(store, product_query: str, size: str = "", color: 
 
     scored = []
     for p in all_products:
-        is_match, score = _evaluate_product_search_match(p, q_str, tokens, distinctive_tokens)
+        is_match, score = _evaluate_product_search_match(
+            p, q_str, tokens, distinctive_tokens, require_all_distinctive=True
+        )
         if not is_match or score <= 0.0:
             if corrected_tokens != tokens or corrected_distinctive != distinctive_tokens:
-                is_match, score = _evaluate_product_search_match(p, " ".join(corrected_tokens), corrected_tokens, corrected_distinctive)
+                is_match, score = _evaluate_product_search_match(
+                    p, " ".join(corrected_tokens), corrected_tokens, corrected_distinctive, require_all_distinctive=True
+                )
         if is_match and score > 0.0:
             scored.append((score, p))
 
@@ -2669,18 +2925,32 @@ async def _find_store_product(store, product_query: str, size: str = "", color: 
         return best_p, None, False, True
 
     chosen_variant = None
-    target_size = size.lower().strip()
-    target_color = color.lower().strip()
+    target_size = effective_size
+    target_color = effective_color
+    size_aliases = {target_size} if target_size else set()
+    for canon, syns in _SIZE_SYNONYMS.items():
+        if target_size and target_size in syns:
+            size_aliases = set(syns) | {canon}
+            break
 
     if target_size or target_color:
+        import direct_order_service
+        matching_vars = []
         for v in variants:
-            opts = " ".join(str(o) for o in [v.get("option1"), v.get("option2"), v.get("option3")] if o).lower()
-            if target_size and target_size not in opts:
+            opt_text = " ".join(str(o) for o in [v.get("title"), v.get("option1"), v.get("option2"), v.get("option3")] if o)
+            opt_words = set(re.findall(r"[a-z0-9]+", opt_text.lower()))
+            if target_size and not (opt_words & size_aliases):
                 continue
-            if target_color and target_color not in opts:
+            if target_color and target_color not in opt_words:
                 continue
-            chosen_variant = v
-            break
+            matching_vars.append(v)
+        if matching_vars:
+            for mv in matching_vars:
+                if direct_order_service.is_variant_in_stock(mv, best_p):
+                    chosen_variant = mv
+                    break
+            if not chosen_variant:
+                chosen_variant = matching_vars[0]
 
     if not chosen_variant:
         import direct_order_service

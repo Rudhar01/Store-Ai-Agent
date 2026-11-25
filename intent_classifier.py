@@ -332,7 +332,11 @@ def _clean_entities(raw, intent: dict, action: dict) -> dict:
                 val_str,
                 flags=re.IGNORECASE,
             ).strip()
-            qty_match = re.match(r"^(\d+)\s*(?:x|units?|pieces?|items?|pcs?|of)?\s+(.+)$", val_cleaned, re.IGNORECASE)
+            qty_match = re.match(
+                r"^(\d+)\s*(?:x\b|units?\b|pieces?\b|items?\b|pcs?\b|qty\b|quantity\b)?(?:\s+of\b)?\s+(.+)$",
+                val_cleaned,
+                re.IGNORECASE,
+            )
             if qty_match and "quantity" in allowed and not out.get("quantity") and not raw.get("quantity"):
                 try:
                     num = int(qty_match.group(1))
@@ -433,12 +437,31 @@ def _is_add_to_cart_query(msg_low: str) -> bool:
     return bool(re.search(r"\b(add|put|place|insert|buy)\b", msg_low))
 
 
+_WORD_NUMBERS = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+}
+_WORD_NUM_RE = re.compile(
+    r"^\s*(?:qty|quantity\s*(?:of)?\s*)?(one|two|three|four|five|six|seven|eight|nine|ten)\s+"
+    r"(?:(?:units?|pieces?|pcs?|items?|qty|quantity|nos?|copies|pairs?)\s+(?:of\s+)?|of\s+)?(.+)$",
+    re.IGNORECASE,
+)
+_CART_ADD_LEAD_IN = re.compile(
+    r"^(?:(?:hi|hello|hey)[,\s]+)?(?:i\s+(?:want|would\s+like|'d\s+like)\s+to\s+|can\s+you\s+|could\s+you\s+|would\s+you\s+|will\s+you\s+|please\s+)*"
+    r"(?:add\s+(?:to|in|into)\s+(?:my\s+|the\s+)?(?:cart|bag|basket)|add|put|place|insert|buy|get)\s+",
+    re.IGNORECASE,
+)
+_CART_ADD_TRAILING = re.compile(
+    r"(?:\s+(?:(?:to|in|into|for)\s+(?:my\s+|the\s+)?(?:cart|bag|basket)|(?:to|in|into|for)\s+(?:cart|bag|basket)|(?:my|the)\s+(?:cart|bag|basket)|cart))?(?:[\s.,!?]+(?:please|for\s+me|right\s+now|now|thanks?|thank\s+you))*[\s.,!?]*$",
+    re.IGNORECASE,
+)
 _CART_REMOVE_LEAD_IN = re.compile(
-    r"^(?:can you\s+)?(?:could you\s+)?(?:please\s+)?(?:remove|delete|take\s+out|take|drop|discard)\s+",
+    r"^(?:(?:hi|hello|hey)[,\s]+)?(?:i\s+(?:want|would\s+like|'d\s+like)\s+to\s+|can\s+you\s+|could\s+you\s+|would\s+you\s+|will\s+you\s+|please\s+)*"
+    r"(?:remove|delete|take\s+out|take\s+off|take|drop|discard|reduce(?:\s+(?:the\s+)?(?:quantity|qty)\s+of)?|decrease(?:\s+(?:the\s+)?(?:quantity|qty)\s+of)?)\s+",
     re.IGNORECASE,
 )
 _CART_REMOVE_TRAILING = re.compile(
-    r"\s+(?:from|out\s+of|off|out|in)?\s*(?:my|the)?\s*(?:cart|bag|basket)\s*$",
+    r"(?:\s+(?:(?:from|out\s+of|off|out|in)\s+(?:my\s+|the\s+)?(?:cart|bag|basket)|(?:from|out\s+of|off|out|in)\s+(?:cart|bag|basket)|(?:my|the)\s+(?:cart|bag|basket)|cart))?(?:[\s.,!?]+(?:please|for\s+me|right\s+now|now|thanks?|thank\s+you))*[\s.,!?]*$",
     re.IGNORECASE,
 )
 _SEARCH_LEAD_IN_PATTERN = re.compile(
@@ -450,10 +473,120 @@ _SEARCH_LEAD_IN_PATTERN = re.compile(
 _SEARCH_FILLER_PATTERN = re.compile(r"\b(products?|items?|please|for me|any|around|got|add|remove|delete|to my cart|from my cart|my cart|cart|some|few|available|your|the|best|all)\b", re.IGNORECASE)
 
 
+def parse_cart_product_and_qty(
+    user_message: str,
+    *,
+    is_remove: bool = False,
+    default_qty: int | None = None,
+) -> tuple[str, int | None]:
+    """Extracts (clean_product_name, quantity) uniformly for cart add/remove messages."""
+    msg = (user_message or "").strip()
+    msg_low = msg.lower()
+    qty = default_qty
+    lead_re = _CART_REMOVE_LEAD_IN if is_remove else _CART_ADD_LEAD_IN
+    trail_re = _CART_REMOVE_TRAILING if is_remove else _CART_ADD_TRAILING
+
+    cleaned = lead_re.sub("", msg)
+    cleaned = trail_re.sub("", cleaned).strip(" .,!?")
+    # Run trailing strip twice in case "from my cart please" / "to my cart now" left a fragment
+    cleaned = trail_re.sub("", cleaned).strip(" .,!?")
+
+    # Numeric variant/item ID references (e.g. "variant 201", "item 201")
+    m_var = re.search(r"\b(?:variant(?:\s*id)?|item(?:\s*id)?|id|product(?:\s*id)?)\s*#?\s*(\d{2,15})\b", cleaned, re.IGNORECASE)
+    if m_var:
+        var_id = m_var.group(1)
+        m_q = re.search(r"\b(\d+)\s*(?:x\b|units?|pieces?|pcs?|items?|qty|quantity)?(?:\s+of\b)?\s+(?:variant|item|id)", cleaned, re.IGNORECASE)
+        if m_q:
+            qty = int(m_q.group(1))
+        return var_id, qty
+
+    if cleaned.isdigit():
+        if len(cleaned) <= 2:
+            return "", int(cleaned)
+        return cleaned, default_qty
+
+    # 1. Leading digit quantity: e.g. "2 units of Silence T-Shirt", "1 qty of Hoodie", "2x Beanie"
+    m_lead_qty = re.match(
+        r"^\s*(?:(?:qty|quantity)\s*(?:of\s+)?)?(\d+)(?!\d|\s*%|\.\d)\s*(?:x\b|(?:units?|pieces?|pcs?|items?|qty|quantity|nos?|copies|pairs?)\b)?(?:\s+of\b)?\s*(.*)$",
+        cleaned,
+        re.IGNORECASE,
+    )
+    if m_lead_qty:
+        parsed_q = int(m_lead_qty.group(1))
+        rest = (m_lead_qty.group(2) or "").strip()
+        if rest or is_remove:
+            qty = parsed_q
+            cleaned = rest
+    else:
+        # 2. Leading word number after verb: e.g. "one unit of Silence T-Shirt", "two hoodies"
+        m_word_num = _WORD_NUM_RE.match(cleaned)
+        if m_word_num:
+            qty = _WORD_NUMBERS[m_word_num.group(1).lower()]
+            cleaned = m_word_num.group(2).strip()
+        else:
+            # 3. Trailing quantity with unit or explicit separator: e.g. "Silence T-Shirt 2 units", "Silence T-Shirt by 1", "Silence T-Shirt (2)", "Silence T-Shirt x2"
+            m_trail_qty = re.match(
+                r"^(.+?)\s+(?:by\s+|qty\s+|quantity\s+|\(\s*)?(\d+)(?!\d|\s*%)\s*(?:x\b|units?|pieces?|pcs?|items?|qty|quantity)\s*\)?\s*$",
+                cleaned,
+                re.IGNORECASE,
+            ) or re.match(
+                r"^(.+?)\s+(?:by|x|qty|quantity)\s*(\d+)(?!\d|\s*%)\s*$",
+                cleaned,
+                re.IGNORECASE,
+            )
+            if m_trail_qty:
+                qty = int(m_trail_qty.group(2))
+                cleaned = m_trail_qty.group(1).strip()
+            else:
+                # 4. Verb + digit fallback on raw message
+                verb_pat = r"(?:remove|delete|take\s+out|take\s+off|take|drop|reduce|decrease)" if is_remove else r"(?:add|put|place|buy|get)"
+                m_verb_qty = re.search(
+                    r"^(?:can you\s+)?(?:could you\s+)?(?:please\s+)?" + verb_pat + r"\s+(\d+)(?!\d|\s*%|\.\d)\s*(?:units?|pieces?|pcs?|items?|qty|quantity)?(?:\s+of\b)?\s+(.+)$",
+                    msg_low,
+                )
+                if m_verb_qty:
+                    qty = int(m_verb_qty.group(1))
+                    cleaned = trail_re.sub("", m_verb_qty.group(2)).strip()
+                else:
+                    # 5. Embedded quantity (e.g. "a slience 1 tshirt", avoiding percentages like "100%")
+                    m_mid_qty = re.search(
+                        r"\b(\d{1,2})(?!\d|\s*%|\.\d)\s*(?:x\b|units?\b|pieces?\b|pcs?\b|items?\b|qty\b|quantity\b)?(?:\s+of\b)?",
+                        cleaned,
+                        re.IGNORECASE,
+                    )
+                    if m_mid_qty:
+                        qty = int(m_mid_qty.group(1))
+                        cleaned = re.sub(
+                            r"\b" + re.escape(m_mid_qty.group(1)) + r"(?!\d|\s*%|\.\d)\s*(?:x\b|units?\b|pieces?\b|pcs?\b|items?\b|qty\b|quantity\b)?(?:\s+of\b)?",
+                            "",
+                            cleaned,
+                            count=1,
+                            flags=re.IGNORECASE,
+                        ).strip()
+
+    cleaned = re.sub(r"^\s*(?:of|from|a|an|the|my)\s+", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"^\s*(?:a|an|the|my)\s+", "", cleaned, flags=re.IGNORECASE).strip(" .,!?")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+
+    # Reject conversational pronouns or bare cart nouns so callers don't search catalog for "it" or "cart"
+    if cleaned.lower() in (
+        "", "to cart", "cart", "from cart", "from my cart", "from", "bag", "basket",
+        "it", "this", "that", "these", "those", "them", "to", "one",
+        "item", "items", "unit", "units", "piece", "pieces",
+        "the item", "product", "the product", "this product",
+        "in cart", "into cart", "it please", "this please", "of it", "of this",
+    ):
+        cleaned = ""
+
+    return cleaned, qty
+
+
 def _is_remove_from_cart_query(msg_low: str) -> bool:
     if any(q in msg_low for q in ["how to", "how do i", "can i remove", "why"]):
         return False
-    if not re.search(r"\b(remove|delete|take\s+out|take|drop|discard)\b", msg_low):
+    if not re.search(r"\b(remove|delete|take\s+out|take\s+off|take|drop|discard|reduce|decrease)\b", msg_low):
+        return False
+    if re.search(r"\b(reduce|decrease)\b", msg_low) and not re.search(r"\b(cart|bag|basket|quantity|qty|unit|units|item|by\s+\d+)\b", msg_low):
         return False
     has_cart_kw = bool(re.search(r"\b(cart|bag|basket)\b", msg_low))
     starts_remove = bool(_CART_REMOVE_LEAD_IN.match(msg_low))
@@ -461,25 +594,7 @@ def _is_remove_from_cart_query(msg_low: str) -> bool:
 
 
 def _extract_remove_cart_product_and_qty(user_message: str) -> tuple[str, int | None]:
-    msg = (user_message or "").strip()
-    msg_low = msg.lower()
-    qty = None
-    m_qty = re.search(r"\b(\d+)\s*(?:x|units?|pieces?|pcs?|items?|of)?\b", msg_low)
-    cleaned = _CART_REMOVE_LEAD_IN.sub("", msg)
-    cleaned = _CART_REMOVE_TRAILING.sub("", cleaned)
-    m_lead_qty = re.match(r"^\s*(\d+)\s*(?:x|units?|pieces?|pcs?|items?|of)?\s+(.+)$", cleaned, re.IGNORECASE)
-    if m_lead_qty:
-        qty = int(m_lead_qty.group(1))
-        cleaned = m_lead_qty.group(2).strip()
-    elif m_qty:
-        m_verb_qty = re.search(r"^(?:can you\s+)?(?:please\s+)?(?:remove|delete|take\s+out|take)\s+(\d+)\s+(.+)$", msg_low)
-        if m_verb_qty:
-            qty = int(m_verb_qty.group(1))
-            cleaned = _CART_REMOVE_TRAILING.sub("", m_verb_qty.group(2)).strip()
-    cleaned = re.sub(r"^\s*(?:a|an|the)\s+", "", cleaned, flags=re.IGNORECASE).strip(" .,!?")
-    if not cleaned or cleaned.lower() in ("from cart", "from my cart", "from", "cart", "it", "this", "item", "that"):
-        return "", qty
-    return cleaned, qty
+    return parse_cart_product_and_qty(user_message, is_remove=True, default_qty=None)
 
 
 def _is_clear_cart_query(msg_low: str) -> bool:
@@ -651,56 +766,8 @@ def _extract_search_product_query(user_message: str) -> tuple[str, bool]:
 
 
 def _extract_cart_product_and_qty(user_message: str) -> tuple[str, int]:
-    msg = (user_message or "").strip()
-    msg_low = msg.lower()
-    qty = 1
-    cleaned = re.sub(
-        r"^(?:can you\s+)?(?:could you\s+)?(?:please\s+)?(?:add\s+to\s+(?:my\s+|the\s+)?cart|add|put|place|insert|buy|get)\s+",
-        "", msg, flags=re.IGNORECASE,
-    )
-    cleaned = re.sub(r"\s+(?:to|in|into|for)?\s*(?:my|the)?\s*(?:cart|bag|basket)\s*$", "", cleaned, flags=re.IGNORECASE).strip()
-
-    # If it explicitly targets a variant ID or item ID (e.g. "variant 201", "variant_id 201", "item 201", "id 201")
-    m_var = re.search(r"\b(?:variant(?:\s*id)?|item(?:\s*id)?|id|product(?:\s*id)?)\s*#?\s*(\d{2,15})\b", cleaned, re.IGNORECASE)
-    if m_var:
-        var_id = m_var.group(1)
-        m_q = re.search(r"\b(\d+)\s*(?:x|units?|pieces?|pcs?|items?|of)?\s+(?:variant|item|id)", cleaned, re.IGNORECASE)
-        if m_q:
-            qty = int(m_q.group(1))
-        return var_id, qty
-
-    if cleaned.isdigit():
-        if len(cleaned) <= 2:
-            return "", int(cleaned)
-        return cleaned, 1
-
-    m_lead_qty = re.match(r"^\s*(\d+)\s*(?:x|units?|pieces?|pcs?|items?|of)?\s+(.+)$", cleaned, re.IGNORECASE)
-    if m_lead_qty:
-        qty = int(m_lead_qty.group(1))
-        cleaned = m_lead_qty.group(2).strip()
-    else:
-        m_verb_qty = re.search(r"^(?:can you\s+)?(?:please\s+)?(?:add|put)\s+(\d+)\s+(.+)$", msg_low)
-        if m_verb_qty:
-            qty = int(m_verb_qty.group(1))
-            cleaned = re.sub(r"\s+(?:to|in|into|for)?\s*(?:my|the)?\s*(?:cart|bag|basket)\s*$", "", m_verb_qty.group(2), flags=re.IGNORECASE).strip()
-        else:
-            m_mid_qty = re.search(r"\b(\d{1,2})\s*(?:x|units?|pieces?|pcs?|items?|of)?\b", cleaned)
-            if m_mid_qty:
-                qty = int(m_mid_qty.group(1))
-                cleaned = re.sub(r"\b" + m_mid_qty.group(1) + r"\s*(?:x|units?|pieces?|pcs?|items?|of)?\b", "", cleaned, flags=re.IGNORECASE).strip()
-
-    cleaned = re.sub(r"^\s*(?:a|an|the)\s+", "", cleaned, flags=re.IGNORECASE).strip(" .,!?")
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-
-    # Reject conversational pronouns or cart references so they don't search the catalog for "it" or "to"
-    if cleaned.lower() in (
-        "", "to cart", "cart", "it", "this", "that", "these", "those", "them",
-        "to", "one", "item", "the item", "product", "the product", "this product",
-        "in cart", "into cart", "it please", "this please", "of it", "of this",
-    ):
-        cleaned = ""
-
-    return cleaned, qty
+    prod, qty = parse_cart_product_and_qty(user_message, is_remove=False, default_qty=1)
+    return prod, (qty if qty is not None else 1)
 
 
 def _is_edit_quantity_query(msg_low: str) -> tuple[bool, str, int]:
