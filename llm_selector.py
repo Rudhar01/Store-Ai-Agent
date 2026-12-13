@@ -100,7 +100,7 @@ def _resolve_primary_config():
 
 
 PRIMARY_API_KEY, PRIMARY_BASE_URL, PRIMARY_MODEL = _resolve_primary_config()
-PRIMARY_TIMEOUT = float(os.environ.get("PRIMARY_LLM_TIMEOUT", "20.0"))
+PRIMARY_TIMEOUT = float(os.environ.get("PRIMARY_LLM_TIMEOUT", "8.0"))
 FALLBACK_TIMEOUT = float(os.environ.get("FALLBACK_LLM_TIMEOUT", "25.0"))
 
 
